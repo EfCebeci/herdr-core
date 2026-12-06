@@ -219,6 +219,14 @@ fn a_command_line_becomes_the_api_request() {
 }
 
 #[test]
+fn short_includes_last_output_ms_only_when_present() {
+    let without = json!({"address": "t1", "argv": ["pi"], "cwd": "/work", "last_output_ms": null});
+    assert!(short(&without).get("last_output_ms").is_none());
+    let with = json!({"address": "t1", "argv": ["pi"], "cwd": "/work", "last_output_ms": 1700000000123u64});
+    assert_eq!(short(&with)["last_output_ms"], json!(1700000000123u64));
+}
+
+#[test]
 fn a_wait_prints_what_happened() {
     let one = |reason: &str| json!({"terminal": "t1", "ended": reason != "timeout", "reason": reason, "status": "working", "turn": 2, "exit_code": 42, "children": []});
     assert!(describe_wait(&one("timeout")).starts_with("t1 still running: working"));

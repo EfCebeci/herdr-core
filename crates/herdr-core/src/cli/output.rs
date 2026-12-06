@@ -145,7 +145,19 @@ pub(super) fn items(terminals: &[Value], header: bool) -> Vec<picker::Item> {
 
 /// The facts an agent acts on; `hc get` has the full record.
 pub(super) fn short(t: &Value) -> Value {
-    let keep = ["address", "name", "template", "parent", "state", "turn", "exit_code", "signal", "reason", "cwd"];
+    let keep = [
+        "address",
+        "name",
+        "template",
+        "parent",
+        "state",
+        "turn",
+        "exit_code",
+        "signal",
+        "reason",
+        "cwd",
+        "last_output_ms",
+    ];
     let mut out: serde_json::Map<String, Value> =
         keep.iter().filter_map(|k| t.get(*k).filter(|v| !v.is_null()).map(|v| (k.to_string(), v.clone()))).collect();
     if let Some(word) = t["status"]["state"].as_str() {

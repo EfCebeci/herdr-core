@@ -61,6 +61,9 @@ pub struct Terminal {
     /// When that word last changed, ms since the epoch; null if it never said.
     #[serde(default)]
     pub status_ms: Option<u64>,
+    /// When the terminal last produced program output, ms since the epoch; null if none yet.
+    #[serde(default)]
+    pub last_output_ms: Option<u64>,
     /// Other 7501 records by id (programs reporting on several things).
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub records: BTreeMap<String, crate::status::Status>,
@@ -291,6 +294,7 @@ impl Registry {
                 identity: new.identity,
                 status: None,
                 status_ms: None,
+                last_output_ms: None,
                 records: BTreeMap::new(),
                 turn: 0,
                 first_task_turn: None,

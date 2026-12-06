@@ -1013,6 +1013,16 @@
             },
             "type": "object"
           },
+          "last_output_ms": {
+            "default": null,
+            "description": "When the terminal last produced program output, ms since the epoch; null if none yet.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": [
               "string",
@@ -1500,6 +1510,16 @@
               "type": "string"
             },
             "type": "object"
+          },
+          "last_output_ms": {
+            "default": null,
+            "description": "When the terminal last produced program output, ms since the epoch; null if none yet.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "name": {
             "type": [

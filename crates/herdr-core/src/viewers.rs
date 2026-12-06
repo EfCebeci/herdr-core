@@ -184,10 +184,14 @@ impl Core {
     /// Program output: through the relay to the screen and every viewer,
     /// then whatever status or title it reported.
     pub fn output(self: &Arc<Self>, st: &mut State, id: u32, bytes: &[u8]) {
-        self.resume_output(st, id, bytes, crate::runtime::now_ms());
+        let now = crate::runtime::now_ms();
+        self.resume_output(st, id, bytes, now);
         st.last_output.insert(id, Instant::now());
         *st.output_seq.entry(id).or_default() += 1;
         if let Some(t) = st.reg.terminals.get_mut(&id) {
+            if !bytes.is_empty() {
+                t.last_output_ms = Some(now);
+            }
             t.printed += bytes.iter().filter(|b| **b == b'\n').count() as u64;
         }
         // While a read scrolls the app, its frames are ours alone: viewers get one repaint after.

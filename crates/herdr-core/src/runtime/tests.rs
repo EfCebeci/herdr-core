@@ -901,3 +901,35 @@ async fn cancelled_stitch_restores_viewport_before_releasing_busy_gate() {
     drop(core);
     remove_root(&root);
 }
+
+#[test]
+fn output_records_last_output_ms_on_public_terminal_without_emitting_events() {
+    use crate::events::{Filter, Sink};
+    use std::sync::atomic::AtomicBool;
+    let (core, root) = test_core();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(64);
+    let id = {
+        let mut st = core.lock();
+        let id = st
+            .reg
+            .create(crate::terminals::NewTerminal { argv: vec!["sh".into()], cwd: "/".into(), ..Default::default() }, 1)
+            .unwrap();
+        core.subscribe(&mut st, Filter::default(), Sink::Plain { tx, behind: Arc::new(AtomicBool::new(false)) });
+        id
+    };
+    let pub_before = serde_json::to_value(crate::terminals::Public(core.lock().reg.terminals[&id].clone())).unwrap();
+    assert_eq!(pub_before["last_output_ms"], Value::Null);
+
+    core.output(&mut core.lock(), id, b"");
+    assert_eq!(core.lock().reg.terminals[&id].last_output_ms, None);
+
+    core.output(&mut core.lock(), id, b"hello\n");
+    let ms = core.lock().reg.terminals[&id].last_output_ms.expect("non-empty output stamps last_output_ms");
+    assert!(ms > 0);
+    let pub_after = serde_json::to_value(crate::terminals::Public(core.lock().reg.terminals[&id].clone())).unwrap();
+    assert_eq!(pub_after["last_output_ms"], json!(ms));
+    assert!(rx.try_recv().is_err(), "output timing stays out of the event stream");
+
+    drop(core);
+    remove_root(&root);
+}
