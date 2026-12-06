@@ -107,6 +107,7 @@ pub fn serve() -> io::Result<()> {
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
         tokio::spawn(core.clone().expire_image_answers());
+        tokio::spawn(crate::schedule::runner::run_scheduler(core.clone()));
         let term = platform::termination();
         tokio::pin!(term);
         loop {
@@ -151,7 +152,7 @@ struct Identity {
 /// What a copy of another machine's disk must not bring along: that
 /// machine's terminals, screens, files, execs and the cores that dialed it.
 /// Kept: the machines it reaches and the clients' docs (settings, not life).
-const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "files", "execs"];
+const CLONE_FORGETS: &[&str] = &["terminals.json", "peers.json", "screens", "files", "execs", "schedule-runs.json"];
 
 /// Permanent core identity: created on first start, kept until state is
 /// wiped, or until the disk turns up under another machine id (a snapshot,

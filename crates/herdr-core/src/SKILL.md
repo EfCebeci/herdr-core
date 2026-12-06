@@ -116,3 +116,5 @@ hc file edit --on vps /srv/app/x.rs --old 'a' --new 'b'
 - Tests that need their own core use their own `HC_SESSION` and scratch
   XDG folders.
 - Errors come as `{error: {kind, message, hint}}`; the hint says what to do.
+- Scheduled isolated template runs (with optional preflight probes):
+  `hc schedule add|ls|rm|test`. They run without touching live terminals.

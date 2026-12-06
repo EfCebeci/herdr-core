@@ -2,7 +2,8 @@
 
 use crate::api::{
     AttachParams, ExecParams, InterruptParams, KeysParams, LabelParams, ListParams, PutParams, ReadParams, RunParams,
-    SendParams, SubscribeParams, TerminalParams, WaitParams,
+    ScheduleAddParams, ScheduleRemoveParams, ScheduleTestParams, SendParams, SubscribeParams, TerminalParams,
+    WaitParams,
 };
 use crate::client;
 use crate::paths::Paths;
@@ -16,12 +17,14 @@ mod file;
 mod machine;
 mod output;
 mod run;
+mod schedule;
 mod server;
 mod update;
 use file::*;
 use machine::*;
 use output::*;
 use run::*;
+use schedule::ScheduleCmd;
 use server::*;
 use update::*;
 
@@ -101,6 +104,11 @@ enum Cmd {
     Events(SubscribeParams),
     /// Templates you can run by name (~/.config/herdr-core/templates; %APPDATA%\herdr-core\templates on Windows).
     Templates,
+    /// Manage recurring daily UTC template runs with optional preflight probes.
+    Schedule {
+        #[command(subcommand)]
+        action: ScheduleCmd,
+    },
     /// Swap this hc for another build and restart (terminals keep running).
     Update {
         /// A herdr-core binary to use (default: download the latest release).
@@ -611,6 +619,7 @@ fn run(cmd: Option<Cmd>, json: bool, asked: bool) -> Result<Option<Out>, RpcErro
             let human = serde_json::to_string_pretty(&r).unwrap_or_default();
             Out { json: r, human }
         }
+        Cmd::Schedule { action } => schedule::run(action, &|m, p| call(m, p))?,
         Cmd::Server { action: action @ (ServerCmd::Start | ServerCmd::Status | ServerCmd::Restart { .. }) } => {
             if let ServerCmd::Restart { fresh } = action {
                 restart(&paths, fresh)?;
@@ -898,6 +907,10 @@ pub const COMMANDS: &[(&str, &str)] = &[
     ("machine login", "machine.connect"),
     ("machine rename", "machine.rename"),
     ("machine rm", "machine.rm"),
+    ("schedule add", "schedule.add"),
+    ("schedule ls", "schedule.list"),
+    ("schedule rm", "schedule.remove"),
+    ("schedule test", "schedule.test"),
 ];
 /// Methods without a command: handshake, opaque document storage, and the
 /// pieces of a put between cores.

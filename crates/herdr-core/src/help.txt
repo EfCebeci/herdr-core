@@ -37,6 +37,7 @@ No terminal
 
 More
   templates                   list templates
+  schedule add|ls|rm|test     scheduled isolated template runs (with optional preflight probe)
   events                      follow changes live
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells

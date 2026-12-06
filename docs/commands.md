@@ -47,6 +47,7 @@ No terminal
 
 More
   templates                   list templates
+  schedule add|ls|rm|test     scheduled isolated template runs (with optional preflight probe)
   events                      follow changes live
   server start|stop|status|restart
                               stop parks kept terminals; next start resumes them or opens shells
@@ -509,6 +510,109 @@ Options:
       --bg                 Start it and come back at once (a server, several workers)
       --timeout <TIMEOUT>  Seconds before a wait checks in, leaving it running (default: config `wait_timeout`, else 180)
   -h, --help               Print help
+```
+
+## hc schedule
+
+```text
+Manage recurring daily UTC template runs with optional preflight probes
+
+Usage: hc schedule [OPTIONS] <COMMAND>
+
+Commands:
+  add   Add or replace a daily UTC schedule
+  ls    List configured schedules and recent attempts
+  rm    Remove a schedule by id
+  test  Evaluate (or dry-run) one schedule now or at a simulated UTC epoch
+  help  Print this message or the help of the given subcommand(s)
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc schedule add
+
+```text
+Add or replace a daily UTC schedule
+
+Usage: hc schedule add [OPTIONS] --at <HH:MM> <ID> <TEMPLATE>
+
+Arguments:
+  <ID>        Stable identifier (1..=64 ASCII letters, digits, '-' or '_')
+  <TEMPLATE>  Template name to run in isolation
+
+Options:
+      --at <HH:MM>
+          Target UTC clock time (`HH:MM`)
+      --json
+          JSON output even in a terminal
+      --lead <LEAD_MINUTES>
+          Minutes before `daily_at_utc` when firing begins (default 0) [default: 0]
+      --max-late <MAX_LATE_MINUTES>
+          Minutes after fire time still accepted after sleep/downtime (default 5) [default: 5]
+      --task <TASK>
+          Optional task appended to the template body
+      --cwd <CWD>
+          Working directory for the scheduled run
+      --timeout <TIMEOUT_SECS>
+          Timeout in seconds for the scheduled run (default 60) [default: 60]
+      --probe <PROBE_COMMAND>
+          Optional preflight probe command returning status JSON on stdout
+      --probe-timeout-ms <PROBE_TIMEOUT_MS>
+          Timeout in milliseconds for the preflight probe (default 5000) [default: 5000]
+      --max-secondary-percent <MAX_SECONDARY_PERCENT>
+          Skip firing when `secondary_used_percent >= limit` (`0..=100`)
+      --probe-max-age-secs <PROBE_MAX_AGE_SECS>
+          Max probe observation age in seconds when `resets_at_epoch` is omitted
+      --disabled
+          Create the schedule in a disabled state
+  -h, --help
+          Print help
+```
+
+## hc schedule ls
+
+```text
+List configured schedules and recent attempts
+
+Usage: hc schedule ls [OPTIONS]
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc schedule rm
+
+```text
+Remove a schedule by id
+
+Usage: hc schedule rm [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Schedule id to remove
+
+Options:
+      --json  JSON output even in a terminal
+  -h, --help  Print help
+```
+
+## hc schedule test
+
+```text
+Evaluate (or dry-run) one schedule now or at a simulated UTC epoch
+
+Usage: hc schedule test [OPTIONS] <ID>
+
+Arguments:
+  <ID>  Schedule id to evaluate
+
+Options:
+      --dry-run                Evaluate timing and probe without persisting or running the template
+      --json                   JSON output even in a terminal
+      --now-epoch <NOW_EPOCH>  Override current UTC epoch seconds (for deterministic simulation)
+  -h, --help                   Print help
 ```
 
 ## hc schema

@@ -46,6 +46,8 @@ pub struct Core {
     dirty: std::sync::atomic::AtomicBool,
     save_due: Notify,
     pub(crate) image_due: Notify,
+    pub(crate) schedule_lock: Arc<tokio::sync::Mutex<()>>,
+    pub(crate) schedule_changed: Notify,
     registry_writer: RegistryWriter,
 }
 
@@ -258,6 +260,8 @@ impl Core {
             dirty: Default::default(),
             save_due: Notify::new(),
             image_due: Notify::new(),
+            schedule_lock: Arc::new(tokio::sync::Mutex::new(())),
+            schedule_changed: Notify::new(),
         });
         core.attach_all()?;
         Ok(core)

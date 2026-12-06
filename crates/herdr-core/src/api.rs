@@ -35,6 +35,7 @@ pub const IDENTITY_VARS: &[&str] = &["TERM", "TERM_PROGRAM", "TERM_PROGRAM_VERSI
 mod doc;
 mod put;
 mod run;
+mod schedule;
 mod types;
 use doc::*;
 use put::*;
@@ -42,6 +43,8 @@ pub use put::{begin_read, forget_puts};
 mod waiting;
 use run::*;
 pub(crate) use run::{child_env, not_stopping, tail, terminal_env, terminal_identity};
+use schedule::*;
+pub use schedule::*;
 pub use types::*;
 use waiting::*;
 
@@ -186,6 +189,18 @@ methods! { Ctx<'_>;
     "machine.rm" => machine_rm, MachineParams => RemoveResult,
         "Forget a machine. Its terminals keep running there.",
         errors ["machine_unknown", "denied"];
+    "schedule.add" => schedule_add, ScheduleAddParams => crate::schedule::Schedule,
+        "Add or replace a recurring daily UTC schedule that launches a template in isolation, optionally gated by a preflight probe.",
+        errors ["invalid_params", "internal", "denied"];
+    "schedule.list" => schedule_list, Empty => ScheduleListResult,
+        "List persisted schedules and recent run records.",
+        errors ["internal", "denied"];
+    "schedule.remove" => schedule_remove, ScheduleRemoveParams => ScheduleRemoveResult,
+        "Remove a persisted schedule by id.",
+        errors ["not_found", "internal", "denied"];
+    "schedule.test" => schedule_test, ScheduleTestParams => crate::schedule::runner::EvalReport,
+        "Evaluate a persisted schedule now (or at a simulated UTC epoch), optionally dry-run without executing.",
+        errors ["not_found", "invalid_params", "spawn_failed", "internal", "denied"];
     "rpc.discover" => rpc_discover, Empty => serde_json::Value,
         "The whole API as an OpenRPC document: every method with its params, result and errors in JSON Schema.",
         errors [];

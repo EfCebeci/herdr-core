@@ -58,6 +58,78 @@
         ],
         "type": "object"
       },
+      "Decision": {
+        "oneOf": [
+          {
+            "properties": {
+              "action": {
+                "const": "wait",
+                "type": "string"
+              },
+              "next_fire_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_window_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "next_fire_epoch",
+              "target_window_key"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "fire",
+                "type": "string"
+              },
+              "fire_epoch": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "target_window_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "target_window_key",
+              "fire_epoch"
+            ],
+            "type": "object"
+          },
+          {
+            "properties": {
+              "action": {
+                "const": "skip",
+                "type": "string"
+              },
+              "detail": {
+                "type": "string"
+              },
+              "reason": {
+                "$ref": "#/components/schemas/SkipReason"
+              },
+              "target_window_key": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "action",
+              "target_window_key",
+              "reason",
+              "detail"
+            ],
+            "type": "object"
+          }
+        ]
+      },
       "Display": {
         "description": "What a viewer's own terminal looks like, reported by the client.",
         "properties": {
@@ -145,6 +217,44 @@
         "type": "object"
       },
       "Empty": {
+        "type": "object"
+      },
+      "EvalReport": {
+        "properties": {
+          "decision": {
+            "$ref": "#/components/schemas/Decision"
+          },
+          "executed": {
+            "type": "boolean"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "now_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probe_summary": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_id": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "now_epoch",
+          "decision",
+          "executed"
+        ],
         "type": "object"
       },
       "ExecResult": {
@@ -847,6 +957,43 @@
         ],
         "type": "object"
       },
+      "ProbeConfig": {
+        "description": "Optional command checked before firing a scheduled run.",
+        "properties": {
+          "command": {
+            "description": "Shell line run before firing; must print one JSON object and exit 0.",
+            "type": "string"
+          },
+          "max_age_secs": {
+            "description": "Maximum observation age in seconds when `resets_at_epoch` is omitted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "max_secondary_percent": {
+            "description": "Skip if `secondary_used_percent` is at or above this limit (`0..=100`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "timeout_ms": {
+            "default": 5000,
+            "description": "Timeout for the probe command in milliseconds (default 5000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "type": "object"
+      },
       "PutBeginResult": {
         "properties": {
           "transfer": {
@@ -927,6 +1074,45 @@
         },
         "required": [
           "removed"
+        ],
+        "type": "object"
+      },
+      "RunRecord": {
+        "description": "Persistent audit entry for one schedule evaluation/execution attempt.",
+        "properties": {
+          "decided_at_epoch": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "exit_code": {
+            "format": "int32",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "outcome": {
+            "type": "string"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "schedule_id": {
+            "type": "string"
+          },
+          "target_window_key": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "schedule_id",
+          "target_window_key",
+          "decided_at_epoch",
+          "outcome"
         ],
         "type": "object"
       },
@@ -1189,6 +1375,119 @@
         ],
         "type": "object"
       },
+      "Schedule": {
+        "description": "One recurring daily UTC schedule targeting a template.",
+        "properties": {
+          "cwd": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "daily_at_utc": {
+            "description": "Target UTC clock time (`HH:MM`).",
+            "type": "string"
+          },
+          "enabled": {
+            "default": true,
+            "type": "boolean"
+          },
+          "id": {
+            "type": "string"
+          },
+          "lead_minutes": {
+            "default": 0,
+            "description": "Minutes before `daily_at_utc` when the run should fire (`0..=1439`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_late_minutes": {
+            "default": 5,
+            "description": "Minutes after the scheduled fire time still accepted (`0..=720`).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "probe": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ProbeConfig"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "task": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "template": {
+            "description": "Template name to run in isolation when triggered.",
+            "type": "string"
+          },
+          "timeout_secs": {
+            "default": 60,
+            "description": "Timeout in seconds for the fired isolated run (default 60).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "id",
+          "daily_at_utc",
+          "template"
+        ],
+        "type": "object"
+      },
+      "ScheduleListResult": {
+        "properties": {
+          "hint": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "keeps_running_after_logout": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "recent_runs": {
+            "items": {
+              "$ref": "#/components/schemas/RunRecord"
+            },
+            "type": "array"
+          },
+          "schedules": {
+            "items": {
+              "$ref": "#/components/schemas/Schedule"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "schedules",
+          "recent_runs"
+        ],
+        "type": "object"
+      },
+      "ScheduleRemoveResult": {
+        "properties": {
+          "removed": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "removed"
+        ],
+        "type": "object"
+      },
       "SendResult": {
         "properties": {
           "started": {
@@ -1227,6 +1526,17 @@
           "turn"
         ],
         "type": "object"
+      },
+      "SkipReason": {
+        "enum": [
+          "disabled",
+          "missed_window",
+          "already_attempted",
+          "unknown_state",
+          "already_active",
+          "secondary_limit_reached"
+        ],
+        "type": "string"
       },
       "Status": {
         "description": "One 7501 record. Words are the program's own; nothing is translated.",
@@ -4833,6 +5143,346 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/RemoveResult"
+        }
+      }
+    },
+    {
+      "description": "Add or replace a recurring daily UTC schedule that launches a template in isolation, optionally gated by a preflight probe.",
+      "errors": [
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "schedule.add",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Working directory for the scheduled run.",
+          "name": "cwd",
+          "required": false,
+          "schema": {
+            "description": "Working directory for the scheduled run.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Target UTC clock time (`HH:MM`).",
+          "name": "daily_at_utc",
+          "required": true,
+          "schema": {
+            "description": "Target UTC clock time (`HH:MM`).",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Create the schedule in a disabled state.",
+          "name": "disabled",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Create the schedule in a disabled state.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Stable identifier (1..=64 ASCII letters, digits, '-' or '_').",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "Stable identifier (1..=64 ASCII letters, digits, '-' or '_').",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Minutes before `daily_at_utc` when firing begins (default 0).",
+          "name": "lead_minutes",
+          "required": false,
+          "schema": {
+            "default": 0,
+            "description": "Minutes before `daily_at_utc` when firing begins (default 0).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Minutes after fire time still accepted after sleep/downtime (default 5).",
+          "name": "max_late_minutes",
+          "required": false,
+          "schema": {
+            "default": 5,
+            "description": "Minutes after fire time still accepted after sleep/downtime (default 5).",
+            "format": "uint32",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Skip firing when `secondary_used_percent >= limit` (`0..=100`).",
+          "name": "max_secondary_percent",
+          "required": false,
+          "schema": {
+            "description": "Skip firing when `secondary_used_percent >= limit` (`0..=100`).",
+            "format": "double",
+            "type": [
+              "number",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Optional preflight probe command returning status JSON on stdout.",
+          "name": "probe_command",
+          "required": false,
+          "schema": {
+            "description": "Optional preflight probe command returning status JSON on stdout.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Max probe observation age in seconds when `resets_at_epoch` is omitted.",
+          "name": "probe_max_age_secs",
+          "required": false,
+          "schema": {
+            "description": "Max probe observation age in seconds when `resets_at_epoch` is omitted.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Timeout in milliseconds for the preflight probe (default 5000).",
+          "name": "probe_timeout_ms",
+          "required": false,
+          "schema": {
+            "default": 5000,
+            "description": "Timeout in milliseconds for the preflight probe (default 5000).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        {
+          "description": "Optional task appended to the template body.",
+          "name": "task",
+          "required": false,
+          "schema": {
+            "description": "Optional task appended to the template body.",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        {
+          "description": "Template name to run in isolation.",
+          "name": "template",
+          "required": true,
+          "schema": {
+            "description": "Template name to run in isolation.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Timeout in seconds for the scheduled run (default 60).",
+          "name": "timeout_secs",
+          "required": false,
+          "schema": {
+            "default": 60,
+            "description": "Timeout in seconds for the scheduled run (default 60).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/Schedule"
+        }
+      }
+    },
+    {
+      "description": "List persisted schedules and recent run records.",
+      "errors": [
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "schedule.list",
+      "paramStructure": "by-name",
+      "params": [],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScheduleListResult"
+        }
+      }
+    },
+    {
+      "description": "Remove a persisted schedule by id.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "schedule.remove",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Schedule id to remove.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "Schedule id to remove.",
+            "type": "string"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/ScheduleRemoveResult"
+        }
+      }
+    },
+    {
+      "description": "Evaluate a persisted schedule now (or at a simulated UTC epoch), optionally dry-run without executing.",
+      "errors": [
+        {
+          "code": -32000,
+          "data": {
+            "kind": "not_found"
+          },
+          "message": "not_found"
+        },
+        {
+          "code": -32602,
+          "data": {
+            "kind": "invalid_params"
+          },
+          "message": "invalid_params"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "spawn_failed"
+          },
+          "message": "spawn_failed"
+        },
+        {
+          "code": -32603,
+          "data": {
+            "kind": "internal"
+          },
+          "message": "internal"
+        },
+        {
+          "code": -32000,
+          "data": {
+            "kind": "denied"
+          },
+          "message": "denied"
+        }
+      ],
+      "name": "schedule.test",
+      "paramStructure": "by-name",
+      "params": [
+        {
+          "description": "Evaluate timing and probe without persisting or running the template.",
+          "name": "dry_run",
+          "required": false,
+          "schema": {
+            "default": false,
+            "description": "Evaluate timing and probe without persisting or running the template.",
+            "type": "boolean"
+          }
+        },
+        {
+          "description": "Schedule id to evaluate.",
+          "name": "id",
+          "required": true,
+          "schema": {
+            "description": "Schedule id to evaluate.",
+            "type": "string"
+          }
+        },
+        {
+          "description": "Override current UTC epoch seconds (for deterministic simulation).",
+          "name": "now_epoch",
+          "required": false,
+          "schema": {
+            "description": "Override current UTC epoch seconds (for deterministic simulation).",
+            "format": "uint64",
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/EvalReport"
         }
       }
     },

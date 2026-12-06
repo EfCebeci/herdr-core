@@ -28,6 +28,7 @@ mod restart;
 mod resume;
 pub mod rpc;
 pub mod runtime;
+pub mod schedule;
 pub mod server;
 pub mod status;
 pub mod stitch;

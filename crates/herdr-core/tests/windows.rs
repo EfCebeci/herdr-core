@@ -916,3 +916,62 @@ fn templates_run_without_sh_on_windows_and_respect_config_shell() {
     let t2 = s.bg(&["ps-tpl"]);
     s.shows(&t2, "ps-tpl-ok");
 }
+
+#[test]
+fn schedule_cli_round_trip_dry_run_and_isolated_fire() {
+    let s = Session::new();
+    let templates_dir = s.root.join("config/herdr-core/templates");
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    let marker = s.root.join("sched-ran.txt");
+    std::fs::write(
+        templates_dir.join("sched-tpl.md"),
+        format!("---\ndescription: scheduled marker\ncommand: echo ran>>\"{}\"\nready: quiet\n---\n", marker.display()),
+    )
+    .unwrap();
+
+    let probe = r#"cmd /c echo {"status":"ok","observed_at_epoch":1796556000,"window_active":false,"secondary_used_percent":40.0}"#;
+    let added = s.json(&[
+        "schedule",
+        "add",
+        "morning",
+        "--at",
+        "09:00",
+        "sched-tpl",
+        "--lead",
+        "120",
+        "--max-late",
+        "5",
+        "--probe",
+        probe,
+        "--max-secondary-percent",
+        "85",
+    ]);
+    assert_eq!(added["id"], "morning");
+
+    let listed = s.json(&["schedule", "ls"]);
+    assert_eq!(listed["schedules"].as_array().unwrap().len(), 1);
+
+    // 2026-12-06T07:01:00Z -> epoch 1796540460 (within 07:00..07:05 fire window for 09:00 UTC target)
+    let now_epoch = "1796540460";
+    let dry = s.json(&["schedule", "test", "morning", "--dry-run", "--now-epoch", now_epoch]);
+    assert_eq!(dry["decision"]["action"], "fire");
+    assert_eq!(dry["executed"], false);
+    assert!(!marker.exists(), "dry-run must not execute");
+
+    let real = s.json(&["schedule", "test", "morning", "--now-epoch", now_epoch]);
+    assert_eq!(real["decision"]["action"], "fire");
+    assert_eq!(real["executed"], true);
+    assert_eq!(real["exit_code"], 0);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+
+    // Second attempt for the same UTC window is skipped cleanly.
+    let again = s.json(&["schedule", "test", "morning", "--now-epoch", "1796540470"]);
+    assert_eq!(again["decision"]["action"], "skip");
+    assert_eq!(again["decision"]["reason"], "already_attempted");
+    assert_eq!(again["executed"], false);
+    assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+
+    let removed = s.json(&["schedule", "rm", "morning"]);
+    assert_eq!(removed["removed"], "morning");
+    assert!(s.json(&["schedule", "ls"])["schedules"].as_array().unwrap().is_empty());
+}

@@ -1,0 +1,216 @@
+//! `schedule.*` API types and handlers.
+
+use super::{Ctx, RpcError};
+use crate::schedule::runner::{EvalReport, evaluate_schedule};
+use crate::schedule::store::{ScheduleStore, load_runs, load_schedules, save_schedules};
+use crate::schedule::{ProbeConfig, RunRecord, Schedule, validate_schedule};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::io;
+
+fn default_max_late() -> u32 {
+    5
+}
+
+fn default_timeout_secs() -> u64 {
+    60
+}
+
+fn default_probe_timeout_ms() -> u64 {
+    5_000
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
+pub struct ScheduleAddParams {
+    /// Stable identifier (1..=64 ASCII letters, digits, '-' or '_').
+    pub id: String,
+    /// Target UTC clock time (`HH:MM`).
+    #[arg(long = "at", value_name = "HH:MM")]
+    pub daily_at_utc: String,
+    /// Template name to run in isolation.
+    pub template: String,
+    /// Minutes before `daily_at_utc` when firing begins (default 0).
+    #[arg(long = "lead", default_value_t = 0)]
+    #[serde(default)]
+    pub lead_minutes: u32,
+    /// Minutes after fire time still accepted after sleep/downtime (default 5).
+    #[arg(long = "max-late", default_value_t = 5)]
+    #[serde(default = "default_max_late")]
+    pub max_late_minutes: u32,
+    /// Optional task appended to the template body.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<String>,
+    /// Working directory for the scheduled run.
+    #[arg(long)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd: Option<String>,
+    /// Timeout in seconds for the scheduled run (default 60).
+    #[arg(long = "timeout", default_value_t = 60)]
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    /// Optional preflight probe command returning status JSON on stdout.
+    #[arg(long = "probe")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_command: Option<String>,
+    /// Timeout in milliseconds for the preflight probe (default 5000).
+    #[arg(long = "probe-timeout-ms", default_value_t = 5000)]
+    #[serde(default = "default_probe_timeout_ms")]
+    pub probe_timeout_ms: u64,
+    /// Skip firing when `secondary_used_percent >= limit` (`0..=100`).
+    #[arg(long = "max-secondary-percent")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_secondary_percent: Option<f64>,
+    /// Max probe observation age in seconds when `resets_at_epoch` is omitted.
+    #[arg(long = "probe-max-age-secs")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub probe_max_age_secs: Option<u64>,
+    /// Create the schedule in a disabled state.
+    #[arg(long)]
+    #[serde(default)]
+    pub disabled: bool,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
+pub struct ScheduleRemoveParams {
+    /// Schedule id to remove.
+    pub id: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ScheduleRemoveResult {
+    pub removed: String,
+}
+
+#[derive(Serialize, JsonSchema)]
+pub struct ScheduleListResult {
+    pub schedules: Vec<Schedule>,
+    pub recent_runs: Vec<RunRecord>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub keeps_running_after_logout: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<String>,
+}
+
+#[derive(Serialize, Deserialize, JsonSchema, clap::Args)]
+pub struct ScheduleTestParams {
+    /// Schedule id to evaluate.
+    pub id: String,
+    /// Evaluate timing and probe without persisting or running the template.
+    #[arg(long)]
+    #[serde(default)]
+    pub dry_run: bool,
+    /// Override current UTC epoch seconds (for deterministic simulation).
+    #[arg(long = "now-epoch")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub now_epoch: Option<u64>,
+}
+
+fn lifecycle_hint(keeps_running_after_logout: Option<bool>) -> Option<String> {
+    if keeps_running_after_logout == Some(false) {
+        Some("core stops on logout unless linger is enabled; scheduled jobs only fire while core is running".into())
+    } else {
+        Some("scheduled jobs fire while this core daemon is running".into())
+    }
+}
+
+pub(super) async fn schedule_add(core: Ctx<'_>, p: ScheduleAddParams) -> Result<Schedule, RpcError> {
+    let probe = p.probe_command.map(|command| ProbeConfig {
+        command,
+        timeout_ms: p.probe_timeout_ms,
+        max_secondary_percent: p.max_secondary_percent,
+        max_age_secs: p.probe_max_age_secs,
+    });
+    let sched = Schedule {
+        id: p.id,
+        enabled: !p.disabled,
+        daily_at_utc: p.daily_at_utc,
+        lead_minutes: p.lead_minutes,
+        max_late_minutes: p.max_late_minutes,
+        template: p.template,
+        task: p.task,
+        cwd: p.cwd,
+        probe,
+        timeout_secs: p.timeout_secs,
+    };
+    validate_schedule(&sched).map_err(RpcError::invalid_params)?;
+    let _guard = core.schedule_lock.lock().await;
+    let state_dir = core.paths.state.clone();
+    let to_save = sched.clone();
+    tokio::task::spawn_blocking(move || -> io::Result<()> {
+        let mut store: ScheduleStore = load_schedules(&state_dir)?;
+        store.schedules.retain(|existing| existing.id != to_save.id);
+        store.schedules.push(to_save);
+        store.schedules.sort_by(|a, b| a.id.cmp(&b.id));
+        save_schedules(&state_dir, &store)
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("schedule add join failed: {e}")))?
+    .map_err(|e| RpcError::internal(format!("cannot save schedules: {e}")))?;
+    core.schedule_changed.notify_one();
+    Ok(sched)
+}
+
+pub(super) async fn schedule_list(core: Ctx<'_>, _: super::Empty) -> Result<ScheduleListResult, RpcError> {
+    let (keeps_running_after_logout, _) = crate::platform::logout_linger();
+    let _guard = core.schedule_lock.lock().await;
+    let state_dir = core.paths.state.clone();
+    let (schedules, runs) = tokio::task::spawn_blocking(move || {
+        let s = load_schedules(&state_dir)?;
+        let r = load_runs(&state_dir)?;
+        Ok::<_, io::Error>((s.schedules, r.runs))
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("schedule list join failed: {e}")))?
+    .map_err(|e| RpcError::internal(format!("cannot read schedules: {e}")))?;
+    let start = runs.len().saturating_sub(20);
+    Ok(ScheduleListResult {
+        schedules,
+        recent_runs: runs[start..].to_vec(),
+        keeps_running_after_logout,
+        hint: lifecycle_hint(keeps_running_after_logout),
+    })
+}
+
+pub(super) async fn schedule_remove(core: Ctx<'_>, p: ScheduleRemoveParams) -> Result<ScheduleRemoveResult, RpcError> {
+    let _guard = core.schedule_lock.lock().await;
+    let state_dir = core.paths.state.clone();
+    let id = p.id.clone();
+    let removed = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+        let mut store = load_schedules(&state_dir)?;
+        let before = store.schedules.len();
+        store.schedules.retain(|s| s.id != id);
+        if store.schedules.len() == before {
+            return Ok(false);
+        }
+        save_schedules(&state_dir, &store)?;
+        Ok(true)
+    })
+    .await
+    .map_err(|e| RpcError::internal(format!("schedule remove join failed: {e}")))?
+    .map_err(|e| RpcError::internal(format!("cannot save schedules: {e}")))?;
+    if !removed {
+        return Err(RpcError::new("not_found", format!("no schedule {:?}", p.id), "see `hc schedule ls`"));
+    }
+    core.schedule_changed.notify_one();
+    Ok(ScheduleRemoveResult { removed: p.id })
+}
+
+pub(super) async fn schedule_test(core: Ctx<'_>, p: ScheduleTestParams) -> Result<EvalReport, RpcError> {
+    let sched = {
+        let _guard = core.schedule_lock.lock().await;
+        let state_dir = core.paths.state.clone();
+        let id = p.id.clone();
+        tokio::task::spawn_blocking(move || -> io::Result<Option<Schedule>> {
+            let store = load_schedules(&state_dir)?;
+            Ok(store.schedules.into_iter().find(|s| s.id == id))
+        })
+        .await
+        .map_err(|e| RpcError::internal(format!("schedule test join failed: {e}")))?
+        .map_err(|e| RpcError::internal(format!("cannot read schedules: {e}")))?
+    }
+    .ok_or_else(|| RpcError::new("not_found", format!("no schedule {:?}", p.id), "see `hc schedule ls`"))?;
+
+    let now_epoch = p.now_epoch.unwrap_or_else(|| crate::runtime::now_ms() / 1000);
+    evaluate_schedule(core, &sched, now_epoch, p.dry_run).await
+}
