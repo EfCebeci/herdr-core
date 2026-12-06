@@ -617,7 +617,7 @@ Options:
 ## hc templates
 
 ```text
-Templates you can run by name (~/.config/herdr-core/templates)
+Templates you can run by name (~/.config/herdr-core/templates; %APPDATA%\herdr-core\templates on Windows)
 
 Usage: hc templates [OPTIONS]
 

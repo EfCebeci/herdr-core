@@ -890,3 +890,29 @@ fn a_lost_kept_terminal_shows_what_its_program_left_above_the_new_shell() {
     let at = |needle: &str| text.find(needle).unwrap_or_else(|| panic!("{needle:?} missing: {text:?}"));
     assert!(at("left-on-screen") < at("this is a new shell") && at("this is a new shell") < at("after-2"), "{text:?}");
 }
+
+#[test]
+fn templates_run_without_sh_on_windows_and_respect_config_shell() {
+    let s = Session::new();
+    let templates_dir = s.root.join("config/herdr-core/templates");
+    std::fs::create_dir_all(&templates_dir).unwrap();
+    std::fs::write(
+        templates_dir.join("probe-tpl.md"),
+        "---\ndescription: probe\ncommand: echo template-ran-ok\nready: quiet\n---\n",
+    )
+    .unwrap();
+    // Run without sh on PATH: uses Windows default (%COMSPEC%).
+    let t1 = s.bg(&["probe-tpl"]);
+    s.shows(&t1, "template-ran-ok");
+
+    // Also verify config.toml `shell` applies to templates.
+    std::fs::write(s.root.join("config/herdr-core/config.toml"), "shell = [\"powershell.exe\", \"-NoLogo\"]\n")
+        .unwrap();
+    std::fs::write(
+        templates_dir.join("ps-tpl.md"),
+        "---\ndescription: ps probe\ncommand: Write-Output ('ps-' + 'tpl-ok')\nready: quiet\n---\n",
+    )
+    .unwrap();
+    let t2 = s.bg(&["ps-tpl"]);
+    s.shows(&t2, "ps-tpl-ok");
+}

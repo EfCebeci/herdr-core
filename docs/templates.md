@@ -48,6 +48,7 @@ The header is a small line-based format, not full YAML:
 | --- | --- |
 | `command` | Required shell command that starts the agent. |
 | `description` | Short text shown in the template list. |
+| `shell` | Optional shell executable for `command` (overrides `config.toml` `shell` and the machine default). |
 | `ready` | Default: wait for an OSC 7501 status report. The value `quiet` waits for output to settle instead. |
 | `submit` | Override the key sequence used to submit text. |
 | `stop` | Override the key sequence used to interrupt a turn. |
@@ -57,12 +58,12 @@ Values are literal text after the first colon, trimmed at each end.
 Do not add YAML quotes around them or use multiline YAML values.
 Unknown fields are ignored.
 The body is the agent's opening instructions. Core appends your task after a blank line.
-The command runs through `sh`, which must be on PATH on Windows too.
+By default, `command` runs through `shell` from `config.toml` if set, else the machine shell (`sh` on Unix, `%COMSPEC%` on Windows). Set `shell` in the template header to override it for one template.
 
 ## Readiness and input
 
 By default, core waits for the agent's first status report before sending the opening message.
-If that does not arrive within 30 seconds by default, it leaves the screen alone.
+If that does not arrive within 60 seconds by default, it leaves the screen alone.
 A trust dialog might be waiting for you. Read the screen before sending again.
 The run result reports whether the first message was sent.
 

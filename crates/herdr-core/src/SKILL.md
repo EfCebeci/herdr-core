@@ -28,6 +28,10 @@ of them and take over. Exact flags: `hc <command> --help`.
 ## Delegate work and collect it
 
 1. Check `hc templates` for a ready-made role (reviewer, implementer...).
+   Templates live in `~/.config/herdr-core/templates/<name>.md`
+   (`%APPDATA%\herdr-core\templates\<name>.md` on Windows; `XDG_CONFIG_HOME` overrides both).
+   Frontmatter fields: `command` (required), `description`, `shell`, `ready`
+   (`quiet` vs default 60 s status report wait), `submit`, `stop`, `paste_gap_ms`.
 2. Start the agent in the background, with the task in the same command,
    and ask it to report back to you.
 3. Keep working. When you need the result, wait for your children.

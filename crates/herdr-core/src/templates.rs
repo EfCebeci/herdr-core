@@ -6,7 +6,7 @@ use crate::rpc::RpcError;
 use crate::runtime::{Core, State};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -19,6 +19,7 @@ pub struct Template {
     /// `report` (default): ready at its first status report. `quiet`: ready
     /// once its output goes quiet, for agents that don't report status.
     pub ready_when_quiet: bool,
+    pub shell: Option<String>,
     pub submit: Option<String>,
     pub stop: Option<String>,
     pub paste_gap_ms: Option<u64>,
@@ -49,6 +50,7 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
         command: String::new(),
         body: body.strip_prefix('\n').unwrap_or(body).trim_end().into(),
         ready_when_quiet: false,
+        shell: None,
         submit: None,
         stop: None,
         paste_gap_ms: None,
@@ -60,6 +62,7 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
             "name" => {} // the file name is the name
             "description" => t.description = value,
             "command" => t.command = value,
+            "shell" => t.shell = (!value.is_empty()).then_some(value),
             "ready" => t.ready_when_quiet = value == "quiet",
             "submit" => t.submit = Some(value),
             "stop" => t.stop = Some(value),
@@ -193,6 +196,45 @@ pub fn first_message(t: &Template, prompt: &str) -> String {
     [t.body.trim(), prompt.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
+fn shell_command_argv(mut base: Vec<String>, command: &str) -> Vec<String> {
+    let exe = Path::new(&base[0]).file_name().and_then(|f| f.to_str()).unwrap_or_default().to_ascii_lowercase();
+    if exe == "cmd.exe" || exe == "cmd" {
+        return vec![base.swap_remove(0), "/d".into(), "/s".into(), "/c".into(), command.into()];
+    }
+    if matches!(exe.as_str(), "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh") {
+        let mut argv = vec![base.remove(0)];
+        for arg in base {
+            let lower = arg.to_ascii_lowercase();
+            if matches!(lower.as_str(), "-noexit" | "-command" | "-c") {
+                continue;
+            }
+            argv.push(arg);
+        }
+        argv.push("-Command".into());
+        argv.push(command.into());
+        return argv;
+    }
+    if base.last().is_some_and(|a| a == "-c") {
+        base.pop();
+    }
+    base.push("-c".into());
+    base.push(command.into());
+    base
+}
+
+/// Command argv for starting `t.command` under `t.shell`, `config.shell`, or
+/// the machine's default shell line.
+pub fn command_argv(t: &Template, config: &crate::config::Config) -> Result<Vec<String>, RpcError> {
+    if let Some(shell) = &t.shell {
+        return Ok(shell_command_argv(vec![shell.clone()], &t.command));
+    }
+    if config.shell.is_some() {
+        let base = config.shell()?;
+        return Ok(shell_command_argv(base, &t.command));
+    }
+    Ok(crate::platform::shell_line(&t.command))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -223,5 +265,37 @@ mod tests {
         assert!(!t.ready_when_quiet);
         assert!(parse("x", "no frontmatter").is_err());
         assert!(parse("x", "---\ndescription: d\n---\n").unwrap_err().contains("no command"));
+    }
+
+    #[test]
+    fn command_argv_uses_template_shell_then_config_shell_then_platform_default() {
+        let default_tpl = parse("t", "---\ncommand: echo hi\n---\n").unwrap();
+        assert_eq!(
+            command_argv(&default_tpl, &crate::config::Config::default()).unwrap(),
+            crate::platform::shell_line("echo hi")
+        );
+
+        let ps_cfg =
+            crate::config::Config { shell: Some(vec!["powershell".into(), "-NoLogo".into()]), ..Default::default() };
+        assert_eq!(command_argv(&default_tpl, &ps_cfg).unwrap(), vec!["powershell", "-NoLogo", "-Command", "echo hi"]);
+
+        let ps_noexit = crate::config::Config {
+            shell: Some(vec!["powershell.exe".into(), "-NoExit".into(), "-NoLogo".into()]),
+            ..Default::default()
+        };
+        assert_eq!(
+            command_argv(&default_tpl, &ps_noexit).unwrap(),
+            vec!["powershell.exe", "-NoLogo", "-Command", "echo hi"]
+        );
+
+        let bash_cfg = crate::config::Config { shell: Some(vec!["bash".into(), "-l".into()]), ..Default::default() };
+        assert_eq!(command_argv(&default_tpl, &bash_cfg).unwrap(), vec!["bash", "-l", "-c", "echo hi"]);
+
+        let override_tpl = parse("t", "---\nshell: sh\ncommand: echo hi\n---\n").unwrap();
+        assert_eq!(override_tpl.shell.as_deref(), Some("sh"));
+        assert_eq!(command_argv(&override_tpl, &ps_cfg).unwrap(), vec!["sh", "-c", "echo hi"]);
+
+        let cmd_tpl = parse("t", "---\nshell: cmd\ncommand: echo hi\n---\n").unwrap();
+        assert_eq!(command_argv(&cmd_tpl, &ps_cfg).unwrap(), vec!["cmd", "/d", "/s", "/c", "echo hi"]);
     }
 }

@@ -99,7 +99,7 @@ enum Cmd {
     Join(crate::home::Join),
     /// Follow fact changes as they happen (one JSON line each when piped).
     Events(SubscribeParams),
-    /// Templates you can run by name (~/.config/herdr-core/templates).
+    /// Templates you can run by name (~/.config/herdr-core/templates; %APPDATA%\herdr-core\templates on Windows).
     Templates,
     /// Swap this hc for another build and restart (terminals keep running).
     Update {
