@@ -156,6 +156,9 @@ pub(super) fn short(t: &Value) -> Value {
     if let Some(place) = place(t) {
         out.insert("where".into(), place.into());
     }
+    if let Some(current) = t["foreground"]["cwd"].as_str().filter(|s| !s.is_empty()) {
+        out.insert("current_cwd".into(), current.into());
+    }
     Value::Object(out)
 }
 

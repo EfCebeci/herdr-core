@@ -157,7 +157,7 @@ fn rows_say_where_a_terminal_lives_else_its_folder_and_no_other_labels() {
 }
 
 #[test]
-fn human_folders_follow_the_foreground_but_json_keeps_the_launch_folder() {
+fn human_folders_follow_the_foreground_and_json_adds_current_cwd_without_changing_launch_cwd() {
     for foreground in [json!({"cwd": "/current/work"}), json!({"cwd": null}), Value::Null] {
         let t = json!({"address": "t1", "argv": ["bash"], "cwd": "/launch/start", "foreground": foreground});
         let original = t.clone();
@@ -165,7 +165,12 @@ fn human_folders_follow_the_foreground_but_json_keeps_the_launch_folder() {
         assert_eq!(folder(&t), cwd.rsplit('/').next().unwrap());
         assert!(picker::plain(&items(std::slice::from_ref(&t), false)[0].rest).contains(&folder(&t)));
         assert!(describe(&t).contains(&format!("  cwd: {cwd}\n")));
-        assert_eq!(short(&t), json!({"address": "t1", "cwd": "/launch/start", "agent": "bash"}));
+        let expected = if foreground["cwd"].is_string() {
+            json!({"address": "t1", "cwd": "/launch/start", "current_cwd": "/current/work", "agent": "bash"})
+        } else {
+            json!({"address": "t1", "cwd": "/launch/start", "agent": "bash"})
+        };
+        assert_eq!(short(&t), expected);
         assert_eq!(t, original, "formatting must not change the full get record");
     }
 }
