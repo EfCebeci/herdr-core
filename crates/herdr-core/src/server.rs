@@ -657,7 +657,11 @@ async fn handle(
             None => Err(RpcError::new("denied", "Home reload requires the local control socket", "")),
         },
         Ok(Some(_)) if home => Err(RpcError::new("denied", "a Home line can only reach this core", "")),
-        _ if home && (method == "hello" || (method.starts_with("machine.") && method != "machine.exec")) => {
+        _ if home
+            && (method == "hello"
+                || method.starts_with("schedule.")
+                || (method.starts_with("machine.") && method != "machine.exec")) =>
+        {
             Err(RpcError::new("denied", "this method is unavailable over a Home line", ""))
         }
         _ if method == "$/orphaned" => crate::remote::orphaned(core, conn, &params).await,

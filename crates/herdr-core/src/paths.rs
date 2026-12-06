@@ -76,6 +76,20 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(path, bytes, crate::platform::open_state_temp, true)
 }
 
+/// Writes and fsyncs `bytes` into a unique sibling temp file without renaming yet,
+/// allowing callers to re-check invariants under a lock before the atomic rename.
+pub(crate) fn write_staged(path: &Path, bytes: &[u8]) -> io::Result<PathBuf> {
+    let tmp = path.with_extension(format!("{}.tmp", crate::platform::random_hex()));
+    let mut file = crate::platform::open_state_temp(&tmp)?;
+    if let Err(e) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    drop(file);
+    Ok(tmp)
+}
+
 pub(crate) fn write_secret(path: &Path, bytes: &[u8]) -> io::Result<()> {
     write_with(path, bytes, crate::platform::open_secret_temp, true)
 }

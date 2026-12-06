@@ -76,9 +76,18 @@ fn parse(name: &str, text: &str) -> Result<Template, String> {
     Ok(t)
 }
 
+/// Rejects path separators, drive letters, parent segments, and hidden names.
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && !name.contains("..")
+        && !name.contains(['/', '\\', ':'])
+        && !name.chars().any(char::is_control)
+}
+
 /// The template called `name`, if there is one.
 pub fn load(paths: &Paths, name: &str) -> Result<Option<Template>, RpcError> {
-    if name.is_empty() || name.contains('/') || name.starts_with('.') {
+    if !valid_name(name) {
         return Ok(None);
     }
     let path = dir(paths).join(format!("{name}.md"));
@@ -202,10 +211,15 @@ fn shell_command_argv(mut base: Vec<String>, command: &str) -> Vec<String> {
         return vec![base.swap_remove(0), "/d".into(), "/s".into(), "/c".into(), command.into()];
     }
     if matches!(exe.as_str(), "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh") {
-        let mut argv = vec![base.remove(0)];
-        for arg in base {
+        let mut iter = base.into_iter();
+        let mut argv = vec![iter.next().unwrap_or_default()];
+        while let Some(arg) = iter.next() {
             let lower = arg.to_ascii_lowercase();
-            if matches!(lower.as_str(), "-noexit" | "-command" | "-c") {
+            if lower == "-noexit" {
+                continue;
+            }
+            if matches!(lower.as_str(), "-command" | "-c") {
+                let _ = iter.next(); // drop the command payload paired with -Command/-c
                 continue;
             }
             argv.push(arg);
@@ -287,6 +301,17 @@ mod tests {
             command_argv(&default_tpl, &ps_noexit).unwrap(),
             vec!["powershell.exe", "-NoLogo", "-Command", "echo hi"]
         );
+
+        let ps_with_cmd = crate::config::Config {
+            shell: Some(vec!["powershell.exe".into(), "-NoExit".into(), "-Command".into(), "Set-Location ~".into()]),
+            ..Default::default()
+        };
+        assert_eq!(command_argv(&default_tpl, &ps_with_cmd).unwrap(), vec!["powershell.exe", "-Command", "echo hi"]);
+
+        for bad in ["", ".hidden", "../x", "..\\x", "sub\\x", "C:\\Windows\\foo", "a/b"] {
+            assert!(!valid_name(bad), "must reject {bad:?}");
+        }
+        assert!(valid_name("reviewer-1_ok"));
 
         let bash_cfg = crate::config::Config { shell: Some(vec!["bash".into(), "-l".into()]), ..Default::default() };
         assert_eq!(command_argv(&default_tpl, &bash_cfg).unwrap(), vec!["bash", "-l", "-c", "echo hi"]);

@@ -124,7 +124,7 @@ pub async fn evaluate_schedule(
 ) -> Result<EvalReport, RpcError> {
     // 1. Pre-check without running the probe if disabled, not due, late, or already attempted.
     let pre_attempted = match select_candidate(sched, now_epoch).map_err(RpcError::invalid_params)? {
-        (Some(cand), _) if sched.enabled && now_epoch <= cand.expire_epoch => {
+        (Some(cand), _) if sched.enabled => {
             let _guard = core.schedule_lock.lock().await;
             load_already_attempted(core, &sched.id, &cand.target_window_key).await?
         }
@@ -252,8 +252,20 @@ async fn execute_write_ahead(
     Ok(EvalReport { schedule_id: sched.id.clone(), now_epoch, decision, probe_summary, executed: true, exit_code })
 }
 
+struct InFlightGuard {
+    set: Arc<std::sync::Mutex<std::collections::HashSet<String>>>,
+    id: String,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.set.lock().unwrap_or_else(|p| p.into_inner()).remove(&self.id);
+    }
+}
+
 /// Daemon background loop evaluating persisted schedules until core shutdown.
 pub async fn run_scheduler(core: Arc<Core>) {
+    let in_flight = Arc::new(std::sync::Mutex::new(std::collections::HashSet::<String>::new()));
     loop {
         if core.lock().stopping {
             return;
@@ -264,14 +276,25 @@ pub async fn run_scheduler(core: Arc<Core>) {
             tokio::task::spawn_blocking(move || store::load_schedules(&state_dir)).await.ok().and_then(Result::ok)
         };
         if let Some(store) = schedules {
-            let now_epoch = now_ms() / 1000;
             for sched in store.schedules.into_iter().filter(|s| s.enabled) {
                 if core.lock().stopping {
                     return;
                 }
-                if let Err(e) = evaluate_schedule(&core, &sched, now_epoch, false).await {
-                    let _ = writeln!(io::stderr(), "core: schedule {}: {}", sched.id, e.message);
+                {
+                    let mut active = in_flight.lock().unwrap_or_else(|p| p.into_inner());
+                    if !active.insert(sched.id.clone()) {
+                        continue;
+                    }
                 }
+                let guard = InFlightGuard { set: in_flight.clone(), id: sched.id.clone() };
+                let core_task = core.clone();
+                tokio::spawn(async move {
+                    let _guard = guard;
+                    let now_epoch = now_ms() / 1000;
+                    if let Err(e) = evaluate_schedule(&core_task, &sched, now_epoch, false).await {
+                        let _ = writeln!(io::stderr(), "core: schedule {}: {}", sched.id, e.message);
+                    }
+                });
             }
         }
         tokio::select! {

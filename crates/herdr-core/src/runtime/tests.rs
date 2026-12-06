@@ -983,8 +983,19 @@ async fn periodic_snapshots_save_only_changed_live_kept_terminals() {
 
     core.output(&mut core.lock(), kept_id, b"second line\r\n");
     assert_eq!(core.snapshot_changed_kept().await, 1);
+    let tmp_files: Vec<_> = std::fs::read_dir(core.paths.state.join("screens"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|ext| ext == "tmp"))
+        .collect();
+    assert!(tmp_files.is_empty(), "staged temp files must be renamed/cleaned up: {tmp_files:?}");
     let restored = core.take_saved_screen(kept_id).expect("saved snapshot exists").plain_text();
     assert!(restored.contains("before crash line") && restored.contains("second line"), "{restored}");
+
+    // Removing the terminal removes any snapshot and periodic snapshots never recreate it.
+    core.remove(&mut core.lock(), kept_id);
+    assert_eq!(core.snapshot_changed_kept().await, 0);
+    assert!(!core.snapshot_path(kept_id).exists());
 
     drop(core);
     remove_root(&root);

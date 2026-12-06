@@ -114,7 +114,15 @@ fn lifecycle_hint(keeps_running_after_logout: Option<bool>) -> Option<String> {
     }
 }
 
+fn require_local(core: Ctx<'_>) -> Result<(), RpcError> {
+    if super::from_afar(core) {
+        return Err(RpcError::new("denied", "manage schedules from this core's local console", ""));
+    }
+    Ok(())
+}
+
 pub(super) async fn schedule_add(core: Ctx<'_>, p: ScheduleAddParams) -> Result<Schedule, RpcError> {
+    require_local(core)?;
     let probe = p.probe_command.map(|command| ProbeConfig {
         command,
         timeout_ms: p.probe_timeout_ms,
@@ -152,6 +160,7 @@ pub(super) async fn schedule_add(core: Ctx<'_>, p: ScheduleAddParams) -> Result<
 }
 
 pub(super) async fn schedule_list(core: Ctx<'_>, _: super::Empty) -> Result<ScheduleListResult, RpcError> {
+    require_local(core)?;
     let (keeps_running_after_logout, _) = crate::platform::logout_linger();
     let _guard = core.schedule_lock.lock().await;
     let state_dir = core.paths.state.clone();
@@ -173,6 +182,7 @@ pub(super) async fn schedule_list(core: Ctx<'_>, _: super::Empty) -> Result<Sche
 }
 
 pub(super) async fn schedule_remove(core: Ctx<'_>, p: ScheduleRemoveParams) -> Result<ScheduleRemoveResult, RpcError> {
+    require_local(core)?;
     let _guard = core.schedule_lock.lock().await;
     let state_dir = core.paths.state.clone();
     let id = p.id.clone();
@@ -197,6 +207,7 @@ pub(super) async fn schedule_remove(core: Ctx<'_>, p: ScheduleRemoveParams) -> R
 }
 
 pub(super) async fn schedule_test(core: Ctx<'_>, p: ScheduleTestParams) -> Result<EvalReport, RpcError> {
+    require_local(core)?;
     let sched = {
         let _guard = core.schedule_lock.lock().await;
         let state_dir = core.paths.state.clone();
@@ -213,4 +224,67 @@ pub(super) async fn schedule_test(core: Ctx<'_>, p: ScheduleTestParams) -> Resul
 
     let now_epoch = p.now_epoch.unwrap_or_else(|| crate::runtime::now_ms() / 1000);
     evaluate_schedule(core, &sched, now_epoch, p.dry_run).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::api::{Call, CoreInfo, Empty};
+    use crate::paths::Paths;
+    use crate::runtime::Core;
+    use std::sync::Arc;
+
+    #[tokio::test]
+    async fn schedule_methods_deny_remote_home_connections() {
+        let root = crate::test_tmp().join(format!("hc-sched-auth-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let home_conn = Arc::new(crate::wire::Conn::for_home());
+        let call = Call { core: &core, conn: Some(&home_conn), plain: None, can_wait: true };
+
+        assert_eq!(schedule_list(&call, Empty {}).await.err().unwrap().kind, "denied");
+        assert_eq!(schedule_remove(&call, ScheduleRemoveParams { id: "a".into() }).await.err().unwrap().kind, "denied");
+        assert_eq!(
+            schedule_test(&call, ScheduleTestParams { id: "a".into(), dry_run: true, now_epoch: None })
+                .await
+                .err()
+                .unwrap()
+                .kind,
+            "denied"
+        );
+        assert_eq!(
+            schedule_add(
+                &call,
+                ScheduleAddParams {
+                    id: "a".into(),
+                    daily_at_utc: "09:00".into(),
+                    template: "warmup".into(),
+                    lead_minutes: 0,
+                    max_late_minutes: 5,
+                    task: None,
+                    cwd: None,
+                    timeout_secs: 60,
+                    probe_command: None,
+                    probe_timeout_ms: 5000,
+                    max_secondary_percent: None,
+                    probe_max_age_secs: None,
+                    disabled: false,
+                },
+            )
+            .await
+            .err()
+            .unwrap()
+            .kind,
+            "denied"
+        );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 }

@@ -14,7 +14,7 @@ use std::io::{self, Write};
 
 pub(crate) const TOKEN: &str = "OSC7577_TOKEN";
 const EXIT_GRACE_MS: u64 = 2000;
-const OWNER_EXIT_WAIT_MS: u64 = 10_000;
+const OWNER_EXIT_WAIT_MS: u64 = 3_000;
 const RAPID_LOSS_MS: u64 = 10_000;
 
 pub(crate) fn owner_exit_wait_ms() -> u64 {
@@ -405,9 +405,10 @@ mod tests {
 
     #[test]
     fn defer_for_alive_owner_respects_bounded_deadline() {
+        const { assert!(OWNER_EXIT_WAIT_MS <= 4_000, "default wait must stay well under 10s recovery tests") };
         let mut s = state();
-        assert!(s.should_defer_for_alive_owner(1_000, 10_000));
-        assert!(s.should_defer_for_alive_owner(10_999, 10_000));
-        assert!(!s.should_defer_for_alive_owner(11_000, 10_000));
+        assert!(s.should_defer_for_alive_owner(1_000, OWNER_EXIT_WAIT_MS));
+        assert!(s.should_defer_for_alive_owner(1_000 + OWNER_EXIT_WAIT_MS - 1, OWNER_EXIT_WAIT_MS));
+        assert!(!s.should_defer_for_alive_owner(1_000 + OWNER_EXIT_WAIT_MS, OWNER_EXIT_WAIT_MS));
     }
 }

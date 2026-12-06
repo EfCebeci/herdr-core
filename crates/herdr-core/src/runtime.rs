@@ -641,6 +641,7 @@ impl Core {
             st.reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect()
         };
         self.changed.notify_waiters(); // execs end
+        self.schedule_changed.notify_one();
         self.kill(&live).await;
         crate::exec::wait_all().await;
         self.wait_for_sweeps();
@@ -681,13 +682,31 @@ impl Core {
         let mut written = 0;
         for (id, seq, bytes) in pending {
             let path = self.snapshot_path(id);
-            match tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await {
-                Ok(Ok(())) => {
+            let path_for_write = path.clone();
+            match tokio::task::spawn_blocking(move || crate::paths::write_staged(&path_for_write, &bytes)).await {
+                Ok(Ok(tmp)) => {
                     let mut st = self.lock();
-                    if st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
-                        st.last_snapshot_seq.insert(id, seq);
+                    let still_valid = !st.stopping
+                        && st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.keep)
+                        && st.output_seq.get(&id).copied() == Some(seq);
+                    if !still_valid {
+                        let _ = std::fs::remove_file(&tmp);
+                        continue;
                     }
-                    written += 1;
+                    match std::fs::rename(&tmp, &path) {
+                        Ok(()) => {
+                            st.last_snapshot_seq.insert(id, seq);
+                            written += 1;
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            let _ = writeln!(
+                                io::stderr(),
+                                "core: cannot periodically save screen of {}: {e}",
+                                crate::terminals::address(id)
+                            );
+                        }
+                    }
                 }
                 Ok(Err(e)) => {
                     let _ = writeln!(

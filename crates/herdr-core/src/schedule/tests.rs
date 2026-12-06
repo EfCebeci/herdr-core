@@ -132,6 +132,20 @@ fn pure_decision_covers_timing_boundaries_midnight_wrap_and_fail_closed_guards()
         evaluate(&midnight, utc(2026, 12, 6, 23, 30, 0), false, &ok_probe(false, None, Some(10.0))).unwrap(),
         Decision::Fire { target_window_key: "2026-12-07T00:30Z".into(), fire_epoch: utc(2026, 12, 6, 23, 30, 0) }
     );
+
+    // Extreme lead_minutes=1439 with 00:00 UTC still finds a valid next_future window (offset +2).
+    let max_lead =
+        Schedule { daily_at_utc: "00:00".into(), lead_minutes: 1439, max_late_minutes: 5, ..sample_schedule() };
+    assert!(matches!(
+        evaluate(&max_lead, utc(2026, 12, 6, 18, 0, 0), false, &ok_probe(false, None, Some(10.0))).unwrap(),
+        Decision::Wait { .. }
+    ));
+
+    // Reject Windows path traversal / drive-letter template names.
+    for bad_tpl in [r"..\secret", r"sub\tpl", r"C:\Windows\tpl", ".hidden", "a/b"] {
+        let bad_sched = Schedule { template: bad_tpl.into(), ..sample_schedule() };
+        assert!(validate_schedule(&bad_sched).is_err(), "must reject template {bad_tpl:?}");
+    }
 }
 
 #[test]
@@ -187,6 +201,9 @@ async fn runner_refuses_to_spawn_when_write_ahead_fails_and_never_touches_live_t
     let second = runner::evaluate_schedule(&core, &sched, now + 10, false).await.unwrap();
     assert!(!second.executed);
     assert!(matches!(second.decision, Decision::Skip { reason: SkipReason::AlreadyAttempted, .. }));
+    // Even after the fire window expires (07:10 > 07:05), an already-fired window reports AlreadyAttempted, not MissedWindow.
+    let after_expire = runner::evaluate_schedule(&core, &sched, utc(2026, 12, 6, 7, 10, 0), true).await.unwrap();
+    assert!(matches!(after_expire.decision, Decision::Skip { reason: SkipReason::AlreadyAttempted, .. }));
     assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
     assert_eq!(core.lock().reg.terminals[&tid].turn, 0);
     assert_eq!(core.lock().reg.terminals.len(), 1);

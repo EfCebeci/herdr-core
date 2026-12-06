@@ -167,7 +167,7 @@ pub fn validate_schedule(s: &Schedule) -> Result<(), String> {
     if s.max_late_minutes > 720 {
         return Err(format!("max_late_minutes {} must be <= 720", s.max_late_minutes));
     }
-    if s.template.trim().is_empty() || s.template.contains('/') || s.template.starts_with('.') {
+    if !crate::templates::valid_name(&s.template) {
         return Err(format!("invalid template name {:?}", s.template));
     }
     if !(1..=600).contains(&s.timeout_secs) {
@@ -207,8 +207,8 @@ pub fn candidate_windows(s: &Schedule, now_epoch: u64) -> Result<Vec<WindowCandi
     let (hour, minute) = parse_hh_mm(&s.daily_at_utc)?;
     let now_ts = i64::try_from(now_epoch).map_err(|_| "now_epoch overflow".to_string())?;
     let today = OffsetDateTime::from_unix_timestamp(now_ts).map_err(|e| e.to_string())?.date();
-    let mut out = Vec::with_capacity(3);
-    for offset in [-1i64, 0, 1] {
+    let mut out = Vec::with_capacity(4);
+    for offset in [-1i64, 0, 1, 2] {
         let day = today + time::Duration::days(offset);
         out.push(candidate_for_date(day, hour, minute, s)?);
     }
@@ -268,7 +268,7 @@ pub fn evaluate(
         return Ok(skip(
             &cand,
             SkipReason::MissedWindow,
-            format!("late by {}s (max_late {}m)", now_epoch - cand.expire_epoch, s.max_late_minutes),
+            format!("past fire window by {}s (max_late {}m)", now_epoch - cand.expire_epoch, s.max_late_minutes),
         ));
     }
     let Some(probe_cfg) = &s.probe else {
