@@ -66,12 +66,8 @@ def main() -> int:
         print(
             json.dumps(
                 {
-                    "status": "ok",
-                    "observed_at_epoch": None,
-                    "window_active": False,
-                    "resets_at_epoch": None,
-                    "secondary_used_percent": None,
-                    "secondary_resets_at_epoch": None,
+                    "status": "unknown",
+                    "error": "no local rate_limits measurement found",
                 }
             )
         )

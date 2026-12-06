@@ -101,12 +101,13 @@ impl Core {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
             let now = now_ms();
+            let now_mono = std::time::Instant::now();
             let mut resume = crate::resume::Resume::new(&self.paths.state);
             let (launch, argv, cwd) = match t.resume.take() {
                 Some(mut old) if resume.is_some() => match old.prepare(&self.paths.state, id, &shell, &cwd) {
                     crate::resume::Prepare::Ready(file, argv, cwd) => (Some(file), argv, cwd),
                     crate::resume::Prepare::OwnerAlive
-                        if old.should_defer_for_alive_owner(now, crate::resume::owner_exit_wait_ms()) =>
+                        if old.should_defer_for_alive_owner(now_mono, crate::resume::owner_exit_wait()) =>
                     {
                         t.resume = Some(old);
                         t.restart_after_ms = now.saturating_add(250);
@@ -142,6 +143,7 @@ impl Core {
             t.paste_gap_ms = None;
             let spawn = proto::Spawn { argv, env, cwd, cols: t.cols, rows: t.rows };
             let identity = t.identity.clone();
+            self.bump_snapshot_gen(id);
             if !restore_screen {
                 let _ = std::fs::remove_file(self.snapshot_path(id));
             }

@@ -68,6 +68,9 @@ pub struct Schedule {
     /// Timeout in seconds for the fired isolated run (default 60).
     #[serde(default = "default_timeout_secs")]
     pub timeout_secs: u64,
+    /// Monotonic revision incremented on create/replace to reject stale in-flight runs.
+    #[serde(default)]
+    pub revision: u64,
 }
 
 /// Vendor-neutral JSON output expected from a preflight probe command.
@@ -202,17 +205,32 @@ fn candidate_for_date(date: Date, hour: u8, minute: u8, s: &Schedule) -> Result<
     Ok(WindowCandidate { target_window_key, target_epoch, fire_epoch, expire_epoch })
 }
 
-/// Produce the 3 UTC candidate windows around `now_epoch` (yesterday, today, tomorrow).
+/// Produce up to 4 UTC candidate windows around `now_epoch` (yesterday through +2 days),
+/// skipping neighbor dates outside the valid Unix epoch / calendar range.
 pub fn candidate_windows(s: &Schedule, now_epoch: u64) -> Result<Vec<WindowCandidate>, String> {
     let (hour, minute) = parse_hh_mm(&s.daily_at_utc)?;
     let now_ts = i64::try_from(now_epoch).map_err(|_| "now_epoch overflow".to_string())?;
     let today = OffsetDateTime::from_unix_timestamp(now_ts).map_err(|e| e.to_string())?.date();
     let mut out = Vec::with_capacity(4);
     for offset in [-1i64, 0, 1, 2] {
-        let day = today + time::Duration::days(offset);
-        out.push(candidate_for_date(day, hour, minute, s)?);
+        let Some(day) = today.checked_add(time::Duration::days(offset)) else { continue };
+        if let Ok(cand) = candidate_for_date(day, hour, minute, s) {
+            out.push(cand);
+        }
+    }
+    if out.is_empty() {
+        return Err("no valid schedule window for timestamp".into());
     }
     Ok(out)
+}
+
+/// Earliest future `fire_epoch` across all enabled schedules after `now_epoch`.
+pub fn next_wake_epoch(schedules: &[Schedule], now_epoch: u64) -> Option<u64> {
+    schedules
+        .iter()
+        .filter(|s| s.enabled)
+        .filter_map(|s| select_candidate(s, now_epoch).ok()?.1.map(|c| c.fire_epoch))
+        .min()
 }
 
 /// Returns `(latest_due, next_future)` so sleep wakeups only evaluate the most recent due window.
@@ -288,9 +306,9 @@ pub fn evaluate(
     }
     let check_age = || -> Result<(), &'static str> {
         if let Some(max_age) = probe_cfg.max_age_secs {
-            let stale = reading.observed_at_epoch.is_none_or(|obs| now_epoch.saturating_sub(obs) > max_age);
-            if stale {
-                return Err("probe observation is stale");
+            let valid = reading.observed_at_epoch.is_some_and(|obs| obs <= now_epoch && now_epoch - obs <= max_age);
+            if !valid {
+                return Err("probe observation is missing, stale, or in the future");
             }
         }
         Ok(())

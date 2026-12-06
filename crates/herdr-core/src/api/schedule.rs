@@ -123,6 +123,15 @@ fn require_local(core: Ctx<'_>) -> Result<(), RpcError> {
 
 pub(super) async fn schedule_add(core: Ctx<'_>, p: ScheduleAddParams) -> Result<Schedule, RpcError> {
     require_local(core)?;
+    if p.probe_command.is_none()
+        && (p.max_secondary_percent.is_some()
+            || p.probe_max_age_secs.is_some()
+            || p.probe_timeout_ms != default_probe_timeout_ms())
+    {
+        return Err(RpcError::invalid_params(
+            "probe options (--max-secondary-percent, --probe-max-age-secs, --probe-timeout-ms) require --probe",
+        ));
+    }
     let probe = p.probe_command.map(|command| ProbeConfig {
         command,
         timeout_ms: p.probe_timeout_ms,
@@ -140,23 +149,28 @@ pub(super) async fn schedule_add(core: Ctx<'_>, p: ScheduleAddParams) -> Result<
         cwd: p.cwd,
         probe,
         timeout_secs: p.timeout_secs,
+        revision: 0,
     };
     validate_schedule(&sched).map_err(RpcError::invalid_params)?;
     let _guard = core.schedule_lock.lock().await;
     let state_dir = core.paths.state.clone();
-    let to_save = sched.clone();
-    tokio::task::spawn_blocking(move || -> io::Result<()> {
+    let mut to_save = sched;
+    let saved = tokio::task::spawn_blocking(move || -> io::Result<Schedule> {
         let mut store: ScheduleStore = load_schedules(&state_dir)?;
+        let max_rev = store.schedules.iter().map(|s| s.revision).max().unwrap_or(0);
+        store.next_revision = store.next_revision.max(max_rev) + 1;
+        to_save.revision = store.next_revision;
         store.schedules.retain(|existing| existing.id != to_save.id);
-        store.schedules.push(to_save);
+        store.schedules.push(to_save.clone());
         store.schedules.sort_by(|a, b| a.id.cmp(&b.id));
-        save_schedules(&state_dir, &store)
+        save_schedules(&state_dir, &store)?;
+        Ok(to_save)
     })
     .await
     .map_err(|e| RpcError::internal(format!("schedule add join failed: {e}")))?
     .map_err(|e| RpcError::internal(format!("cannot save schedules: {e}")))?;
     core.schedule_changed.notify_one();
-    Ok(sched)
+    Ok(saved)
 }
 
 pub(super) async fn schedule_list(core: Ctx<'_>, _: super::Empty) -> Result<ScheduleListResult, RpcError> {
@@ -222,8 +236,7 @@ pub(super) async fn schedule_test(core: Ctx<'_>, p: ScheduleTestParams) -> Resul
     }
     .ok_or_else(|| RpcError::new("not_found", format!("no schedule {:?}", p.id), "see `hc schedule ls`"))?;
 
-    let now_epoch = p.now_epoch.unwrap_or_else(|| crate::runtime::now_ms() / 1000);
-    evaluate_schedule(core, &sched, now_epoch, p.dry_run).await
+    evaluate_schedule(core, &sched, p.now_epoch, p.dry_run).await
 }
 
 #[cfg(test)]
@@ -283,6 +296,69 @@ mod tests {
             .kind,
             "denied"
         );
+
+        drop(core);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn schedule_add_rejects_probe_guards_without_probe_command() {
+        let root = crate::test_tmp().join(format!("hc-sched-guard-{}", crate::platform::random_hex()));
+        let paths = Paths {
+            state: root.join("state"),
+            config: root.join("config.toml"),
+            socket: root.join("run/core.sock"),
+            holder_socket: root.join("run/core.holder.sock"),
+        };
+        paths.create_dirs().unwrap();
+        let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+        let call = Call { core: &core, conn: None, plain: None, can_wait: true };
+
+        let err1 = schedule_add(
+            &call,
+            ScheduleAddParams {
+                id: "a".into(),
+                daily_at_utc: "09:00".into(),
+                template: "warmup".into(),
+                lead_minutes: 0,
+                max_late_minutes: 5,
+                task: None,
+                cwd: None,
+                timeout_secs: 60,
+                probe_command: None,
+                probe_timeout_ms: 5000,
+                max_secondary_percent: Some(85.0),
+                probe_max_age_secs: None,
+                disabled: false,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err1.kind, "invalid_params");
+
+        let err2 = schedule_add(
+            &call,
+            ScheduleAddParams {
+                id: "b".into(),
+                daily_at_utc: "09:00".into(),
+                template: "warmup".into(),
+                lead_minutes: 0,
+                max_late_minutes: 5,
+                task: None,
+                cwd: None,
+                timeout_secs: 60,
+                probe_command: None,
+                probe_timeout_ms: 5000,
+                max_secondary_percent: None,
+                probe_max_age_secs: Some(600),
+                disabled: false,
+            },
+        )
+        .await
+        .err()
+        .unwrap();
+        assert_eq!(err2.kind, "invalid_params");
 
         drop(core);
         let _ = std::fs::remove_dir_all(&root);

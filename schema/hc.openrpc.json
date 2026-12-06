@@ -1419,6 +1419,13 @@
               }
             ]
           },
+          "revision": {
+            "default": 0,
+            "description": "Monotonic revision incremented on create/replace to reject stale in-flight runs.",
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
           "task": {
             "type": [
               "string",

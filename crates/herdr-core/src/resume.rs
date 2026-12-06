@@ -11,14 +11,21 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{self, Write};
+use std::time::{Duration, Instant};
 
 pub(crate) const TOKEN: &str = "OSC7577_TOKEN";
 const EXIT_GRACE_MS: u64 = 2000;
 const OWNER_EXIT_WAIT_MS: u64 = 3_000;
+const MAX_OWNER_EXIT_WAIT_MS: u64 = 30_000;
 const RAPID_LOSS_MS: u64 = 10_000;
 
-pub(crate) fn owner_exit_wait_ms() -> u64 {
-    std::env::var("HC_RESUME_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(OWNER_EXIT_WAIT_MS)
+pub(crate) fn owner_exit_wait() -> Duration {
+    let ms = std::env::var("HC_RESUME_WAIT_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(OWNER_EXIT_WAIT_MS)
+        .min(MAX_OWNER_EXIT_WAIT_MS);
+    Duration::from_millis(ms)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -61,7 +68,7 @@ pub(crate) struct Resume {
     pub launch: Option<String>,
     pub rearmed: bool,
     #[serde(skip)]
-    pub(crate) owner_wait_since_ms: Option<u64>,
+    pub(crate) owner_wait_since: Option<Instant>,
 }
 
 impl fmt::Debug for Resume {
@@ -99,7 +106,7 @@ impl Resume {
             stream: Stream::default(),
             launch: None,
             rearmed: false,
-            owner_wait_since_ms: None,
+            owner_wait_since: None,
         })
     }
 
@@ -197,9 +204,9 @@ impl Resume {
             .map(|(_, record)| record)
     }
 
-    pub(crate) fn should_defer_for_alive_owner(&mut self, now_ms: u64, max_wait_ms: u64) -> bool {
-        let since = *self.owner_wait_since_ms.get_or_insert(now_ms);
-        now_ms.saturating_sub(since) < max_wait_ms
+    pub(crate) fn should_defer_for_alive_owner(&mut self, now: Instant, max_wait: Duration) -> bool {
+        let since = *self.owner_wait_since.get_or_insert(now);
+        now.saturating_duration_since(since) < max_wait
     }
 
     pub(crate) fn prepare(&self, state: &std::path::Path, id: u32, shell: &[String], cwd: &str) -> Prepare {
@@ -318,7 +325,7 @@ mod tests {
             stream: Stream::default(),
             launch: None,
             rearmed: false,
-            owner_wait_since_ms: None,
+            owner_wait_since: None,
         }
     }
 
@@ -406,9 +413,12 @@ mod tests {
     #[test]
     fn defer_for_alive_owner_respects_bounded_deadline() {
         const { assert!(OWNER_EXIT_WAIT_MS <= 4_000, "default wait must stay well under 10s recovery tests") };
+        const { assert!(MAX_OWNER_EXIT_WAIT_MS <= 30_000, "override wait must stay bounded") };
         let mut s = state();
-        assert!(s.should_defer_for_alive_owner(1_000, OWNER_EXIT_WAIT_MS));
-        assert!(s.should_defer_for_alive_owner(1_000 + OWNER_EXIT_WAIT_MS - 1, OWNER_EXIT_WAIT_MS));
-        assert!(!s.should_defer_for_alive_owner(1_000 + OWNER_EXIT_WAIT_MS, OWNER_EXIT_WAIT_MS));
+        let t0 = Instant::now();
+        let wait = Duration::from_millis(OWNER_EXIT_WAIT_MS);
+        assert!(s.should_defer_for_alive_owner(t0, wait));
+        assert!(s.should_defer_for_alive_owner(t0 + Duration::from_millis(OWNER_EXIT_WAIT_MS - 1), wait));
+        assert!(!s.should_defer_for_alive_owner(t0 + wait, wait));
     }
 }

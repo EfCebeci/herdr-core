@@ -25,14 +25,16 @@ The probe command must print one JSON object on stdout and exit `0`:
 
 ## Example: Zero-Token Codex Session Probe
 
+Pass the template name positionally and use an absolute path for `--probe` (preflight probes execute with `$HOME` as their working directory):
+
 ```sh
 hc schedule add warmup-0900 \
   --at 09:00 \
+  warmup \
   --lead 120 \
   --max-late 5 \
-  --template warmup \
   --task "Reply OK." \
-  --probe "python3 examples/probes/codex-passive-probe.py" \
+  --probe "python3 /path/to/herdr-core/examples/probes/codex-passive-probe.py" \
   --max-secondary-percent 85
 
 hc schedule test warmup-0900 --dry-run

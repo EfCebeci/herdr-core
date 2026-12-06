@@ -178,6 +178,8 @@ fn load_identity(state: &Path, machine_id: Option<String>) -> io::Result<CoreInf
                     return Err(io::Error::new(e.kind(), format!("forgetting the copied {name}: {e}")));
                 }
             }
+            crate::schedule::store::disable_all_schedules(state)
+                .map_err(|e| io::Error::new(e.kind(), format!("disabling copied schedules: {e}")))?;
             CoreInfo { id: platform::random_hex(), name: hostname() }
         }
         Some(saved) if saved.machine_id == machine_id || machine_id.is_none() => return Ok(saved.info),

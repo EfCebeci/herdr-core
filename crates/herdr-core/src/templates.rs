@@ -205,46 +205,120 @@ pub fn first_message(t: &Template, prompt: &str) -> String {
     [t.body.trim(), prompt.trim()].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join("\n\n")
 }
 
-fn shell_command_argv(mut base: Vec<String>, command: &str) -> Vec<String> {
+fn shell_command_argv(mut base: Vec<String>, command: &str) -> Result<Vec<String>, RpcError> {
+    if base.is_empty() {
+        return Err(RpcError::invalid_params("config.shell must not be empty"));
+    }
     let exe = Path::new(&base[0]).file_name().and_then(|f| f.to_str()).unwrap_or_default().to_ascii_lowercase();
     if exe == "cmd.exe" || exe == "cmd" {
-        return vec![base.swap_remove(0), "/d".into(), "/s".into(), "/c".into(), command.into()];
+        return Ok(vec![base.swap_remove(0), "/d".into(), "/s".into(), "/c".into(), command.into()]);
     }
     if matches!(exe.as_str(), "powershell.exe" | "powershell" | "pwsh.exe" | "pwsh") {
         let mut iter = base.into_iter();
         let mut argv = vec![iter.next().unwrap_or_default()];
-        while let Some(arg) = iter.next() {
+        let mut expect_value = false;
+        for arg in iter {
             let lower = arg.to_ascii_lowercase();
+            if expect_value {
+                argv.push(arg);
+                expect_value = false;
+                continue;
+            }
             if lower == "-noexit" {
                 continue;
             }
             if matches!(lower.as_str(), "-command" | "-c") {
-                let _ = iter.next(); // drop the command payload paired with -Command/-c
+                break; // -Command/-c consumes every remaining argument as its payload
+            }
+            if matches!(lower.as_str(), "-file" | "-f" | "-encodedcommand" | "-e" | "-ec") {
+                return Err(RpcError::invalid_params(format!(
+                    "config.shell uses {arg}, which cannot wrap a template command"
+                )));
+            }
+            if matches!(
+                lower.as_str(),
+                "-executionpolicy"
+                    | "-ep"
+                    | "-windowstyle"
+                    | "-inputformat"
+                    | "-outputformat"
+                    | "-configurationname"
+                    | "-settingsfile"
+            ) {
+                argv.push(arg);
+                expect_value = true;
                 continue;
+            }
+            if !arg.starts_with('-') {
+                return Err(RpcError::invalid_params(format!(
+                    "config.shell has unsupported positional argument {arg:?} for PowerShell"
+                )));
             }
             argv.push(arg);
         }
+        if expect_value {
+            return Err(RpcError::invalid_params("config.shell ends with an option missing its value"));
+        }
         argv.push("-Command".into());
         argv.push(command.into());
-        return argv;
+        return Ok(argv);
     }
-    if base.last().is_some_and(|a| a == "-c") {
-        base.pop();
+    let is_posix =
+        matches!(exe.trim_end_matches(".exe"), "sh" | "bash" | "zsh" | "dash" | "ash" | "ksh" | "mksh" | "fish");
+    let mut iter = base.into_iter();
+    let mut argv = vec![iter.next().unwrap_or_default()];
+    let mut expect_value = false;
+    for arg in iter {
+        if expect_value {
+            argv.push(arg);
+            expect_value = false;
+            continue;
+        }
+        if arg == "-c" {
+            break; // -c consumes the command string and any following positional args
+        }
+        if is_posix
+            && arg.starts_with('-')
+            && !arg.starts_with("--")
+            && arg.len() > 2
+            && arg[1..].bytes().all(|b| b.is_ascii_alphabetic())
+            && arg[1..].contains('c')
+        {
+            let rest: String = arg[1..].chars().filter(|&ch| ch != 'c').collect();
+            if !rest.is_empty() {
+                argv.push(format!("-{rest}"));
+            }
+            break;
+        }
+        if is_posix && matches!(arg.as_str(), "-o" | "+o" | "-O" | "+O") {
+            argv.push(arg);
+            expect_value = true;
+            continue;
+        }
+        if arg == "--" || !arg.starts_with('-') {
+            return Err(RpcError::invalid_params(format!(
+                "config.shell argument {arg:?} cannot safely wrap a template command"
+            )));
+        }
+        argv.push(arg);
     }
-    base.push("-c".into());
-    base.push(command.into());
-    base
+    if expect_value {
+        return Err(RpcError::invalid_params("config.shell ends with an option missing its value"));
+    }
+    argv.push("-c".into());
+    argv.push(command.into());
+    Ok(argv)
 }
 
 /// Command argv for starting `t.command` under `t.shell`, `config.shell`, or
 /// the machine's default shell line.
 pub fn command_argv(t: &Template, config: &crate::config::Config) -> Result<Vec<String>, RpcError> {
     if let Some(shell) = &t.shell {
-        return Ok(shell_command_argv(vec![shell.clone()], &t.command));
+        return shell_command_argv(vec![shell.clone()], &t.command);
     }
     if config.shell.is_some() {
         let base = config.shell()?;
-        return Ok(shell_command_argv(base, &t.command));
+        return shell_command_argv(base, &t.command);
     }
     Ok(crate::platform::shell_line(&t.command))
 }
@@ -303,10 +377,26 @@ mod tests {
         );
 
         let ps_with_cmd = crate::config::Config {
-            shell: Some(vec!["powershell.exe".into(), "-NoExit".into(), "-Command".into(), "Set-Location ~".into()]),
+            shell: Some(vec![
+                "powershell.exe".into(),
+                "-NoExit".into(),
+                "-NoLogo".into(),
+                "-Command".into(),
+                "Write-Host".into(),
+                "old".into(),
+            ]),
             ..Default::default()
         };
-        assert_eq!(command_argv(&default_tpl, &ps_with_cmd).unwrap(), vec!["powershell.exe", "-Command", "echo hi"]);
+        assert_eq!(
+            command_argv(&default_tpl, &ps_with_cmd).unwrap(),
+            vec!["powershell.exe", "-NoLogo", "-Command", "echo hi"]
+        );
+
+        let ps_file = crate::config::Config {
+            shell: Some(vec!["powershell.exe".into(), "-File".into(), "init.ps1".into()]),
+            ..Default::default()
+        };
+        assert!(command_argv(&default_tpl, &ps_file).is_err());
 
         for bad in ["", ".hidden", "../x", "..\\x", "sub\\x", "C:\\Windows\\foo", "a/b"] {
             assert!(!valid_name(bad), "must reject {bad:?}");
@@ -316,11 +406,53 @@ mod tests {
         let bash_cfg = crate::config::Config { shell: Some(vec!["bash".into(), "-l".into()]), ..Default::default() };
         assert_eq!(command_argv(&default_tpl, &bash_cfg).unwrap(), vec!["bash", "-l", "-c", "echo hi"]);
 
+        let bash_old_cmd = crate::config::Config {
+            shell: Some(vec!["bash".into(), "-c".into(), "old-cmd".into(), "arg0".into()]),
+            ..Default::default()
+        };
+        assert_eq!(command_argv(&default_tpl, &bash_old_cmd).unwrap(), vec!["bash", "-c", "echo hi"]);
+
+        let bash_lc = crate::config::Config {
+            shell: Some(vec!["bash".into(), "-lc".into(), "old-cmd".into()]),
+            ..Default::default()
+        };
+        assert_eq!(command_argv(&default_tpl, &bash_lc).unwrap(), vec!["bash", "-l", "-c", "echo hi"]);
+
+        let bash_script =
+            crate::config::Config { shell: Some(vec!["bash".into(), "script.sh".into()]), ..Default::default() };
+        assert!(command_argv(&default_tpl, &bash_script).is_err());
+
         let override_tpl = parse("t", "---\nshell: sh\ncommand: echo hi\n---\n").unwrap();
         assert_eq!(override_tpl.shell.as_deref(), Some("sh"));
         assert_eq!(command_argv(&override_tpl, &ps_cfg).unwrap(), vec!["sh", "-c", "echo hi"]);
 
         let cmd_tpl = parse("t", "---\nshell: cmd\ncommand: echo hi\n---\n").unwrap();
         assert_eq!(command_argv(&cmd_tpl, &ps_cfg).unwrap(), vec!["cmd", "/d", "/s", "/c", "echo hi"]);
+
+        // Execute the rewritten argv on the host shell to confirm only the template command runs.
+        let live_cfg = if cfg!(windows) {
+            crate::config::Config {
+                shell: Some(vec![
+                    "powershell".into(),
+                    "-NoProfile".into(),
+                    "-NoExit".into(),
+                    "-Command".into(),
+                    "Write-Output".into(),
+                    "OLD_CMD".into(),
+                ]),
+                ..Default::default()
+            }
+        } else {
+            crate::config::Config {
+                shell: Some(vec!["sh".into(), "-c".into(), "echo OLD_CMD".into()]),
+                ..Default::default()
+            }
+        };
+        let live_tpl = parse("t", "---\ncommand: echo NEW_CMD\n---\n").unwrap();
+        let argv = command_argv(&live_tpl, &live_cfg).unwrap();
+        let out = std::process::Command::new(&argv[0]).args(&argv[1..]).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("NEW_CMD") && !stdout.contains("OLD_CMD"), "{stdout:?}");
     }
 }

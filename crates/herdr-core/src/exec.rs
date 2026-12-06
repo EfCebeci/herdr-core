@@ -116,24 +116,26 @@ pub fn sweep_leftovers(state: &Path) {
     });
 }
 
-/// The folder `cwd` names, starting from this machine's home directory
-/// (never the core's inherited autostart working directory).
-/// Checks `HOME` first so explicit overrides work on every platform,
-/// then `std::env::home_dir()`, falling back to `current_dir()` or `/`.
-pub fn folder(cwd: Option<&str>, _from_afar: bool) -> String {
+/// The folder `cwd` names: defaults to this machine's home directory when `cwd`
+/// is omitted (never the core's inherited autostart working directory), while
+/// preserving relative `cwd` resolution against the core's folder for local
+/// callers and against home for remote callers.
+pub fn folder(cwd: Option<&str>, from_afar: bool) -> String {
     let home = std::env::var("HOME")
         .ok()
         .filter(|h| !h.is_empty())
         .or_else(|| std::env::home_dir().map(|d| d.display().to_string()));
     let fallback = std::env::current_dir().ok().map(|d| d.display().to_string());
-    folder_from(cwd, home.as_deref(), fallback.as_deref())
+    folder_from(cwd, from_afar, home.as_deref(), fallback.as_deref())
 }
 
-fn folder_from(cwd: Option<&str>, home: Option<&str>, current_dir: Option<&str>) -> String {
-    let start = home.or(current_dir).unwrap_or("/");
+fn folder_from(cwd: Option<&str>, from_afar: bool, home: Option<&str>, current_dir: Option<&str>) -> String {
     match cwd {
-        Some(cwd) => Path::new(start).join(cwd).display().to_string(),
-        None => start.to_string(),
+        Some(cwd) => {
+            let base = if from_afar { home.or(current_dir) } else { current_dir.or(home) }.unwrap_or("/");
+            Path::new(base).join(cwd).display().to_string()
+        }
+        None => home.or(current_dir).unwrap_or("/").to_string(),
     }
 }
 
@@ -348,14 +350,19 @@ mod tests {
         assert_eq!(folder(None, false), folder(None, true));
         let home = if cfg!(windows) { r"C:\Users\alice" } else { "/home/alice" };
         let core_cwd = if cfg!(windows) { r"C:\Windows\Temp" } else { "/tmp" };
-        assert_eq!(folder_from(None, Some(home), Some(core_cwd)), home);
+        assert_eq!(folder_from(None, false, Some(home), Some(core_cwd)), home);
+        assert_eq!(folder_from(None, true, Some(home), Some(core_cwd)), home);
         assert_eq!(
-            folder_from(Some("sub"), Some(home), Some(core_cwd)),
+            folder_from(Some("sub"), true, Some(home), Some(core_cwd)),
             Path::new(home).join("sub").display().to_string()
         );
+        assert_eq!(
+            folder_from(Some("sub"), false, Some(home), Some(core_cwd)),
+            Path::new(core_cwd).join("sub").display().to_string()
+        );
         let abs = if cfg!(windows) { r"C:\work\proj" } else { "/work/proj" };
-        assert_eq!(folder_from(Some(abs), Some(home), Some(core_cwd)), abs);
-        assert_eq!(folder_from(None, None, Some(core_cwd)), core_cwd);
-        assert_eq!(folder_from(None, None, None), "/");
+        assert_eq!(folder_from(Some(abs), false, Some(home), Some(core_cwd)), abs);
+        assert_eq!(folder_from(None, false, None, Some(core_cwd)), core_cwd);
+        assert_eq!(folder_from(None, false, None, None), "/");
     }
 }

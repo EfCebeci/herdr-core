@@ -992,6 +992,20 @@ async fn periodic_snapshots_save_only_changed_live_kept_terminals() {
     let restored = core.take_saved_screen(kept_id).expect("saved snapshot exists").plain_text();
     assert!(restored.contains("before crash line") && restored.contains("second line"), "{restored}");
 
+    // Busy terminal: new output arriving after snapshot capture must NOT starve publication,
+    // and leaves the terminal dirty so the next snapshot captures the newer output too.
+    core.output(&mut core.lock(), kept_id, b"burst-1\r\n");
+    assert_eq!(core.snapshot_changed_kept().await, 1);
+    core.output(&mut core.lock(), kept_id, b"burst-2\r\n");
+    assert_eq!(core.snapshot_changed_kept().await, 1);
+
+    // record_finish bumps snapshot_fence generation and saves the final screen cleanly.
+    core.output(&mut core.lock(), kept_id, b"final-exit-line\r\n");
+    core.record_finish(&mut core.lock(), kept_id, Exit { code: Some(0), signal: None }, "exited");
+    let final_text = core.take_saved_screen(kept_id).expect("final snapshot exists").plain_text();
+    assert!(final_text.contains("final-exit-line"), "{final_text}");
+    assert_eq!(core.snapshot_changed_kept().await, 0, "finished kept terminal is no longer periodically snapshotted");
+
     // Removing the terminal removes any snapshot and periodic snapshots never recreate it.
     core.remove(&mut core.lock(), kept_id);
     assert_eq!(core.snapshot_changed_kept().await, 0);

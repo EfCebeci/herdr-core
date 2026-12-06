@@ -48,7 +48,19 @@ pub struct Core {
     pub(crate) image_due: Notify,
     pub(crate) schedule_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: Notify,
+    /// In-flight background scheduler tasks: stop and handover await them.
+    pub(crate) scheduler_tasks: Arc<std::sync::atomic::AtomicUsize>,
+    pub(crate) scheduler_done: Notify,
+    /// Serializes periodic snapshot renames against terminal finish/remove/handover.
+    /// Lock order: always `core.state` -> `snapshot_fence`, never the reverse.
+    pub(crate) snapshot_fence: Arc<Mutex<SnapshotFence>>,
     registry_writer: RegistryWriter,
+}
+
+#[derive(Default)]
+pub(crate) struct SnapshotFence {
+    gens: HashMap<u32, u64>,
+    stopped: bool,
 }
 
 #[derive(Default)]
@@ -264,6 +276,9 @@ impl Core {
             image_due: Notify::new(),
             schedule_lock: Arc::new(tokio::sync::Mutex::new(())),
             schedule_changed: Notify::new(),
+            scheduler_tasks: Default::default(),
+            scheduler_done: Notify::new(),
+            snapshot_fence: Default::default(),
         });
         core.attach_all()?;
         Ok(core)
@@ -413,10 +428,15 @@ impl Core {
             v.conn.with(|out| out.finish(v.channel, end.to_string().as_bytes()));
         }
         st.relays.remove(&id);
-        if let Some(snapshot) = st.screens.remove(&id).and_then(|s| s.snapshot())
-            && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
+        let final_snapshot = st.screens.remove(&id).and_then(|s| s.snapshot());
         {
-            let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
+            let mut fence = self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner());
+            *fence.gens.entry(id).or_insert(0) += 1;
+            if let Some(snapshot) = final_snapshot
+                && let Err(e) = write_atomic(&self.snapshot_path(id), &snapshot)
+            {
+                let _ = writeln!(io::stderr(), "core: cannot save screen of {}: {e}", crate::terminals::address(id));
+            }
         }
         // `--rm`: gone now, unless a run or its parent is waiting for the result.
         let rm = st.reg.terminals.get(&id).is_some_and(|t| {
@@ -458,7 +478,11 @@ impl Core {
         let Some(was) = st.reg.terminals.remove(&id) else { return };
         st.last_snapshot_seq.remove(&id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
-        let _ = std::fs::remove_file(self.snapshot_path(id));
+        {
+            let mut fence = self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner());
+            *fence.gens.entry(id).or_insert(0) += 1;
+            let _ = std::fs::remove_file(self.snapshot_path(id));
+        }
         crate::api::forget_puts(st, |t| t.terminal == id);
         let _ = std::fs::remove_dir_all(crate::put::dir(&self.paths.state, id));
         self.save(st);
@@ -595,8 +619,30 @@ impl Core {
         }
     }
 
+    pub(crate) fn bump_snapshot_gen(&self, id: u32) {
+        let mut fence = self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner());
+        *fence.gens.entry(id).or_insert(0) += 1;
+    }
+
+    async fn wait_for_scheduler_tasks(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let notified = self.scheduler_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.scheduler_tasks.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+                return;
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+
     /// Planned restart: the holder keeps programs; we save every screen exactly.
     pub async fn handover(&self) -> io::Result<()> {
+        self.schedule_changed.notify_one();
+        self.wait_for_scheduler_tasks().await;
         self.wait_for_sweeps();
         self.goodbye(Goodbye::Handover);
         self.wait_for_sweeps(); // a holder that died during goodbye left one
@@ -620,7 +666,10 @@ impl Core {
                 .filter_map(|(id, gate)| Some((*id, gate.snapshot()?)))
                 .collect();
             let State { screens, relays, .. } = &mut *st;
+            let mut fence = self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner());
+            fence.stopped = true;
             for (id, screen) in screens.iter_mut() {
+                *fence.gens.entry(*id).or_insert(0) += 1;
                 if let Some(relay) = relays.get_mut(id) {
                     relay.flush(screen);
                 }
@@ -628,6 +677,7 @@ impl Core {
                     let _ = write_atomic(&self.snapshot_path(*id), &snapshot);
                 }
             }
+            drop(fence);
             self.save(&st);
         }
         self.registry_writer.flush().await
@@ -638,10 +688,12 @@ impl Core {
         let live: Vec<u32> = {
             let mut st = self.lock();
             st.stopping = true;
+            self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner()).stopped = true;
             st.reg.terminals.values().filter(|t| t.is_live()).map(|t| t.id()).collect()
         };
         self.changed.notify_waiters(); // execs end
         self.schedule_changed.notify_one();
+        self.wait_for_scheduler_tasks().await;
         self.kill(&live).await;
         crate::exec::wait_all().await;
         self.wait_for_sweeps();
@@ -658,11 +710,17 @@ impl Core {
     }
 
     /// Persist screens of live kept terminals whose `output_seq` advanced since
-    /// the last snapshot, using atomic writes off the Tokio executor thread.
+    /// the last snapshot, running all disk I/O (stage, fsync, rename, cleanup)
+    /// off the Tokio executor thread and fencing against finish/remove/handover
+    /// via per-terminal lifecycle generations so busy terminals are never starved.
     pub(crate) async fn snapshot_changed_kept(self: &Arc<Self>) -> usize {
-        let pending: Vec<(u32, u64, Vec<u8>)> = {
+        let pending: Vec<(u32, u64, u64, Vec<u8>)> = {
             let st = self.lock();
-            if st.stopping {
+            if st.stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst) {
+                return 0;
+            }
+            let fence = self.snapshot_fence.lock().unwrap_or_else(|p| p.into_inner());
+            if fence.stopped {
                 return 0;
             }
             st.reg
@@ -671,43 +729,46 @@ impl Core {
                 .filter(|(_, t)| t.is_live() && t.keep)
                 .filter_map(|(&id, _)| {
                     let seq = st.output_seq.get(&id).copied().unwrap_or(0);
-                    if seq == 0 || st.last_snapshot_seq.get(&id).copied() == Some(seq) {
+                    if seq == 0 || st.last_snapshot_seq.get(&id).copied().unwrap_or(0) >= seq {
                         return None;
                     }
+                    let snap_gen = fence.gens.get(&id).copied().unwrap_or(0);
                     let bytes = st.screens.get(&id)?.snapshot()?;
-                    Some((id, seq, bytes))
+                    Some((id, seq, snap_gen, bytes))
                 })
                 .collect()
         };
         let mut written = 0;
-        for (id, seq, bytes) in pending {
+        for (id, seq, snap_gen, bytes) in pending {
             let path = self.snapshot_path(id);
-            let path_for_write = path.clone();
-            match tokio::task::spawn_blocking(move || crate::paths::write_staged(&path_for_write, &bytes)).await {
-                Ok(Ok(tmp)) => {
-                    let mut st = self.lock();
-                    let still_valid = !st.stopping
-                        && st.reg.terminals.get(&id).is_some_and(|t| t.is_live() && t.keep)
-                        && st.output_seq.get(&id).copied() == Some(seq);
-                    if !still_valid {
+            let fence = self.snapshot_fence.clone();
+            let res = tokio::task::spawn_blocking(move || -> io::Result<bool> {
+                let tmp = crate::paths::write_staged(&path, &bytes)?;
+                let guard = fence.lock().unwrap_or_else(|p| p.into_inner());
+                let still_valid = !guard.stopped && guard.gens.get(&id).copied().unwrap_or(0) == snap_gen;
+                if !still_valid {
+                    drop(guard);
+                    let _ = std::fs::remove_file(&tmp);
+                    return Ok(false);
+                }
+                match std::fs::rename(&tmp, &path) {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        drop(guard);
                         let _ = std::fs::remove_file(&tmp);
-                        continue;
-                    }
-                    match std::fs::rename(&tmp, &path) {
-                        Ok(()) => {
-                            st.last_snapshot_seq.insert(id, seq);
-                            written += 1;
-                        }
-                        Err(e) => {
-                            let _ = std::fs::remove_file(&tmp);
-                            let _ = writeln!(
-                                io::stderr(),
-                                "core: cannot periodically save screen of {}: {e}",
-                                crate::terminals::address(id)
-                            );
-                        }
+                        Err(e)
                     }
                 }
+            })
+            .await;
+            match res {
+                Ok(Ok(true)) => {
+                    let mut st = self.lock();
+                    let entry = st.last_snapshot_seq.entry(id).or_insert(0);
+                    *entry = (*entry).max(seq);
+                    written += 1;
+                }
+                Ok(Ok(false)) => {}
                 Ok(Err(e)) => {
                     let _ = writeln!(
                         io::stderr(),
@@ -724,13 +785,33 @@ impl Core {
     }
 
     /// Periodically snapshots changed live kept terminals when `snapshot_interval_secs` is configured.
+    /// Reads config metadata/contents off the Tokio executor and caches by mtime so disabled
+    /// or unchanged configs do not parse `config.toml` every tick.
     pub(crate) async fn snapshot_kept_periodically(self: Arc<Self>) {
         let mut last_tick = Instant::now();
+        let mut cached_stamp: Option<Option<(SystemTime, u64)>> = None;
+        let mut cached_interval: Option<Duration> = None;
         loop {
-            if self.lock().stopping {
+            if self.lock().stopping || self.restart.load(std::sync::atomic::Ordering::SeqCst) {
                 return;
             }
-            match self.settings().snapshot_interval() {
+            let cfg_path = self.paths.config.clone();
+            let prev_stamp = cached_stamp;
+            let prev_interval = cached_interval;
+            if let Ok((stamp, interval)) = tokio::task::spawn_blocking(move || {
+                let stamp = std::fs::metadata(&cfg_path).ok().and_then(|m| Some((m.modified().ok()?, m.len())));
+                if prev_stamp == Some(stamp) {
+                    return (Some(stamp), prev_interval);
+                }
+                let interval = crate::config::load(&cfg_path).unwrap_or_default().snapshot_interval();
+                (Some(stamp), interval)
+            })
+            .await
+            {
+                cached_stamp = stamp;
+                cached_interval = interval;
+            }
+            match cached_interval {
                 Some(every) => {
                     if last_tick.elapsed() >= every {
                         let _ = self.snapshot_changed_kept().await;

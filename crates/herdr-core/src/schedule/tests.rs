@@ -20,6 +20,7 @@ fn sample_schedule() -> Schedule {
             max_age_secs: None,
         }),
         timeout_secs: 60,
+        revision: 1,
     }
 }
 
@@ -141,6 +142,38 @@ fn pure_decision_covers_timing_boundaries_midnight_wrap_and_fail_closed_guards()
         Decision::Wait { .. }
     ));
 
+    // Reject future observed_at_epoch when max_age_secs is configured (never treat future as age 0).
+    let with_age = Schedule {
+        probe: Some(ProbeConfig {
+            command: "echo probe".into(),
+            timeout_ms: 5000,
+            max_secondary_percent: None,
+            max_age_secs: Some(600),
+        }),
+        ..sample_schedule()
+    };
+    let future_probe = ProbeOutcome::Reading(ProbeReading {
+        status: "ok".into(),
+        observed_at_epoch: Some(utc(2026, 12, 6, 7, 5, 0)),
+        window_active: Some(false),
+        resets_at_epoch: None,
+        secondary_used_percent: None,
+        secondary_resets_at_epoch: None,
+    });
+    assert!(matches!(
+        evaluate(&with_age, utc(2026, 12, 6, 7, 1, 0), false, &future_probe).unwrap(),
+        Decision::Skip { reason: SkipReason::UnknownState, .. }
+    ));
+
+    // Epoch 0 skips negative 1969-12-31 candidate instead of failing.
+    assert!(candidate_windows(&s, 0).unwrap().len() >= 3);
+    assert!(matches!(evaluate(&s, 0, false, &ProbeOutcome::NotConfigured).unwrap(), Decision::Wait { .. }));
+
+    // Dynamic wakeup targets exact fire_epoch even for max_late_minutes=0 (never skips over 15s tick).
+    let tight = Schedule { max_late_minutes: 0, ..sample_schedule() };
+    let wake = runner::sleep_until_next_wake(&[tight], utc(2026, 12, 6, 6, 59, 55) * 1000);
+    assert!(wake >= std::time::Duration::from_secs(5) && wake <= std::time::Duration::from_millis(5100), "{wake:?}");
+
     // Reject Windows path traversal / drive-letter template names.
     for bad_tpl in [r"..\secret", r"sub\tpl", r"C:\Windows\tpl", ".hidden", "a/b"] {
         let bad_sched = Schedule { template: bad_tpl.into(), ..sample_schedule() };
@@ -149,12 +182,43 @@ fn pure_decision_covers_timing_boundaries_midnight_wrap_and_fail_closed_guards()
 }
 
 #[test]
-fn write_ahead_store_guarantees_at_most_once_across_reloads() {
+fn write_ahead_store_guarantees_at_most_once_past_500_runs_and_across_races() {
     let dir = crate::test_tmp().join(format!("hc-sched-store-{}", crate::platform::random_hex()));
     std::fs::create_dir_all(&dir).unwrap();
-    assert!(store::record_attempt_write_ahead(&dir, "morning", "2026-12-06T09:00Z", 1000).unwrap());
-    assert!(!store::record_attempt_write_ahead(&dir, "morning", "2026-12-06T09:00Z", 1005).unwrap());
-    assert!(store::has_attempt(&store::load_runs(&dir).unwrap(), "morning", "2026-12-06T09:00Z"));
+    let key = "2026-12-06T09:00Z";
+    let expire = 2_000;
+    assert!(store::record_attempt_write_ahead(&dir, "sched-0", key, expire, 1_000).unwrap());
+    assert!(!store::record_attempt_write_ahead(&dir, "sched-0", key, expire, 1_005).unwrap());
+
+    // Push 505 distinct other schedules in the same open window so MAX_RUNS (500) evicts sched-0 from display history.
+    for i in 1..=505 {
+        assert!(store::record_attempt_write_ahead(&dir, &format!("sched-{i}"), key, expire, 1_010).unwrap());
+    }
+    let loaded = store::load_runs(&dir).unwrap();
+    assert_eq!(loaded.runs.len(), 500, "display history remains bounded at MAX_RUNS");
+    assert!(store::has_attempt(&loaded, "sched-0", key), "dedup marker must survive MAX_RUNS trimming");
+    assert!(!store::record_attempt_write_ahead(&dir, "sched-0", key, expire, 1_500).unwrap());
+
+    // Verify revision/enabled/existence verification in claim_attempt_write_ahead + clone disabling.
+    let sched = sample_schedule();
+    store::save_schedules(&dir, &store::ScheduleStore { schedules: vec![sched.clone()], next_revision: 1 }).unwrap();
+    assert_eq!(
+        store::claim_attempt_write_ahead(&dir, "missing", 1, true, key, expire, 1_500).unwrap(),
+        store::ClaimOutcome::StaleSchedule("removed")
+    );
+    assert_eq!(
+        store::claim_attempt_write_ahead(&dir, &sched.id, 99, true, key, expire, 1_500).unwrap(),
+        store::ClaimOutcome::StaleSchedule("replaced")
+    );
+    store::disable_all_schedules(&dir).unwrap();
+    assert_eq!(
+        store::claim_attempt_write_ahead(&dir, &sched.id, 1, true, key, expire, 1_500).unwrap(),
+        store::ClaimOutcome::StaleSchedule("disabled")
+    );
+    let after_clone = store::load_schedules(&dir).unwrap();
+    assert!(!after_clone.schedules[0].enabled);
+    assert!(after_clone.schedules[0].revision > 1);
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -184,29 +248,139 @@ async fn runner_refuses_to_spawn_when_write_ahead_fails_and_never_touches_live_t
     };
 
     // Force write-ahead failure by creating a directory where schedule-runs.json would be written.
-    std::fs::create_dir_all(core.paths.state.join("schedule-runs.json")).unwrap();
     let sched = Schedule { probe: None, ..sample_schedule() };
+    store::save_schedules(
+        &core.paths.state,
+        &store::ScheduleStore { schedules: vec![sched.clone()], next_revision: 1 },
+    )
+    .unwrap();
+    std::fs::create_dir_all(core.paths.state.join("schedule-runs.json")).unwrap();
     let now = utc(2026, 12, 6, 7, 1, 0);
-    let err = runner::evaluate_schedule(&core, &sched, now, false).await.unwrap_err();
+    let err = runner::evaluate_schedule(&core, &sched, Some(now), false).await.unwrap_err();
     assert_eq!(err.kind, "internal");
     assert!(!marker.exists(), "must not spawn when write-ahead fails");
 
     // Restore valid state path, run once, and verify second call is skipped + live terminal untouched.
     std::fs::remove_dir(core.paths.state.join("schedule-runs.json")).unwrap();
-    let first = runner::evaluate_schedule(&core, &sched, now, false).await.unwrap();
+    let first = runner::evaluate_schedule(&core, &sched, Some(now), false).await.unwrap();
     assert!(first.executed);
     assert_eq!(first.exit_code, Some(0));
     assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
+    let persisted = store::load_runs(&core.paths.state).unwrap();
+    assert_eq!(persisted.runs.last().unwrap().outcome, "fired");
+    assert_eq!(persisted.runs.last().unwrap().exit_code, Some(0));
 
-    let second = runner::evaluate_schedule(&core, &sched, now + 10, false).await.unwrap();
+    let second = runner::evaluate_schedule(&core, &sched, Some(now + 10), false).await.unwrap();
     assert!(!second.executed);
     assert!(matches!(second.decision, Decision::Skip { reason: SkipReason::AlreadyAttempted, .. }));
     // Even after the fire window expires (07:10 > 07:05), an already-fired window reports AlreadyAttempted, not MissedWindow.
-    let after_expire = runner::evaluate_schedule(&core, &sched, utc(2026, 12, 6, 7, 10, 0), true).await.unwrap();
+    let after_expire = runner::evaluate_schedule(&core, &sched, Some(utc(2026, 12, 6, 7, 10, 0)), true).await.unwrap();
     assert!(matches!(after_expire.decision, Decision::Skip { reason: SkipReason::AlreadyAttempted, .. }));
     assert_eq!(std::fs::read_to_string(&marker).unwrap().lines().count(), 1);
     assert_eq!(core.lock().reg.terminals[&tid].turn, 0);
     assert_eq!(core.lock().reg.terminals.len(), 1);
+
+    drop(core);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn runner_aborts_launch_if_schedule_removed_during_probe_and_reports_finish_persist_error() {
+    let root = crate::test_tmp().join(format!("hc-sched-race-{}", crate::platform::random_hex()));
+    let paths = Paths {
+        state: root.join("state"),
+        config: root.join("config.toml"),
+        socket: root.join("run/core.sock"),
+        holder_socket: root.join("run/core.holder.sock"),
+    };
+    paths.create_dirs().unwrap();
+    let cfg_dir = paths.config.parent().unwrap().to_path_buf();
+    std::fs::create_dir_all(cfg_dir.join("templates")).unwrap();
+    let marker = root.join("should-not-run.txt");
+    std::fs::write(
+        cfg_dir.join("templates/warmup.md"),
+        format!("---\ncommand: echo ran>>\"{}\"\n---\n", marker.display()),
+    )
+    .unwrap();
+
+    let core = Core::start(paths, CoreInfo { id: "test".into(), name: "test".into() }).unwrap();
+    let probe_cmd = if cfg!(windows) {
+        r#"powershell -NoProfile -Command "Start-Sleep -Milliseconds 350; Write-Output '{\"status\":\"ok\",\"window_active\":false}'""#
+    } else {
+        r#"sleep 0.35; printf '{"status":"ok","window_active":false}\n'"#
+    };
+    let sched = Schedule {
+        id: "racer".into(),
+        probe: Some(ProbeConfig {
+            command: probe_cmd.into(),
+            timeout_ms: 5000,
+            max_secondary_percent: None,
+            max_age_secs: None,
+        }),
+        ..sample_schedule()
+    };
+    store::save_schedules(
+        &core.paths.state,
+        &store::ScheduleStore { schedules: vec![sched.clone()], next_revision: 1 },
+    )
+    .unwrap();
+
+    let core_rm = core.clone();
+    let rm_task = tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let _guard = core_rm.schedule_lock.lock().await;
+        store::save_schedules(&core_rm.paths.state, &store::ScheduleStore { schedules: vec![], next_revision: 1 })
+            .unwrap();
+    });
+
+    let now = utc(2026, 12, 6, 7, 1, 0);
+    let report = runner::evaluate_schedule(&core, &sched, Some(now), false).await.unwrap();
+    rm_task.await.unwrap();
+    assert!(!report.executed, "removed schedule must not launch after probe");
+    assert!(matches!(report.decision, Decision::Skip { reason: SkipReason::Disabled, .. }));
+    assert!(!marker.exists());
+
+    // Now test finish_attempt persistence error propagation: template replaces schedule-runs.json with a directory.
+    let runs_file = core.paths.state.join("schedule-runs.json");
+    let sabotage_cmd = if cfg!(windows) {
+        let p = runs_file.display().to_string().replace('\'', "''");
+        format!(
+            r#"powershell -NoProfile -Command "Remove-Item -LiteralPath '{p}' -Force; New-Item -ItemType Directory -Path '{p}' | Out-Null""#
+        )
+    } else {
+        format!(r#"rm -f "{0}" && mkdir -p "{0}""#, runs_file.display())
+    };
+    std::fs::write(cfg_dir.join("templates/sabotage.md"), format!("---\ncommand: {sabotage_cmd}\n---\n")).unwrap();
+    let sab = Schedule { id: "sab".into(), template: "sabotage".into(), probe: None, revision: 2, ..sample_schedule() };
+    store::save_schedules(&core.paths.state, &store::ScheduleStore { schedules: vec![sab.clone()], next_revision: 2 })
+        .unwrap();
+    let err = runner::evaluate_schedule(&core, &sab, Some(now), false).await.unwrap_err();
+    assert_eq!(err.kind, "internal", "caller must be notified when finish_attempt fails to persist: {err:?}");
+
+    // Verify live mode refreshes wall-clock now_epoch AFTER a slow probe instead of reusing pre-probe time.
+    let before = crate::runtime::now_ms() / 1000;
+    let dt = time::OffsetDateTime::from_unix_timestamp(before as i64).unwrap();
+    let slow_probe = if cfg!(windows) {
+        r#"powershell -NoProfile -Command "Start-Sleep -Milliseconds 1100; Write-Output '{\"status\":\"ok\",\"window_active\":false}'""#
+    } else {
+        r#"sleep 1.1; printf '{"status":"ok","window_active":false}\n'"#
+    };
+    let live_sched = Schedule {
+        id: "live-clock".into(),
+        daily_at_utc: format!("{:02}:{:02}", dt.hour(), dt.minute()),
+        lead_minutes: 0,
+        max_late_minutes: 5,
+        probe: Some(ProbeConfig {
+            command: slow_probe.into(),
+            timeout_ms: 5000,
+            max_secondary_percent: None,
+            max_age_secs: None,
+        }),
+        ..sample_schedule()
+    };
+    std::fs::remove_dir(core.paths.state.join("schedule-runs.json")).unwrap();
+    let live_rep = runner::evaluate_schedule(&core, &live_sched, None, true).await.unwrap();
+    assert!(live_rep.now_epoch > before, "post-probe clock must advance: {} <= {}", live_rep.now_epoch, before);
 
     drop(core);
     let _ = std::fs::remove_dir_all(&root);
