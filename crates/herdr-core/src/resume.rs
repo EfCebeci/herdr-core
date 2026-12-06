@@ -14,7 +14,19 @@ use std::io::{self, Write};
 
 pub(crate) const TOKEN: &str = "OSC7577_TOKEN";
 const EXIT_GRACE_MS: u64 = 2000;
+const OWNER_EXIT_WAIT_MS: u64 = 10_000;
 const RAPID_LOSS_MS: u64 = 10_000;
+
+pub(crate) fn owner_exit_wait_ms() -> u64 {
+    std::env::var("HC_RESUME_WAIT_MS").ok().and_then(|v| v.parse().ok()).unwrap_or(OWNER_EXIT_WAIT_MS)
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Prepare {
+    Ready(String, Vec<String>, String),
+    OwnerAlive,
+    None,
+}
 
 pub(crate) fn prepare_state(state: &std::path::Path, registry: &mut crate::terminals::Registry) {
     let unavailable = platform::secure_state_dir(state)
@@ -48,6 +60,8 @@ pub(crate) struct Resume {
     stream: Stream,
     pub launch: Option<String>,
     pub rearmed: bool,
+    #[serde(skip)]
+    pub(crate) owner_wait_since_ms: Option<u64>,
 }
 
 impl fmt::Debug for Resume {
@@ -85,6 +99,7 @@ impl Resume {
             stream: Stream::default(),
             launch: None,
             rearmed: false,
+            owner_wait_since_ms: None,
         })
     }
 
@@ -182,21 +197,25 @@ impl Resume {
             .map(|(_, record)| record)
     }
 
-    pub(crate) fn prepare(
-        &self,
-        state: &std::path::Path,
-        id: u32,
-        shell: &[String],
-        cwd: &str,
-    ) -> Option<(String, Vec<String>, String)> {
+    pub(crate) fn should_defer_for_alive_owner(&mut self, now_ms: u64, max_wait_ms: u64) -> bool {
+        let since = *self.owner_wait_since_ms.get_or_insert(now_ms);
+        now_ms.saturating_sub(since) < max_wait_ms
+    }
+
+    pub(crate) fn prepare(&self, state: &std::path::Path, id: u32, shell: &[String], cwd: &str) -> Prepare {
         if platform::resume_user().as_ref() != Some(&self.user) {
-            return None;
+            return Prepare::None;
         }
-        let record = self.choice()?;
+        let Some(record) = self.choice() else {
+            return Prepare::None;
+        };
         if matches!(platform::resume_process(record.owner.pid), ProcessState::Alive(p) if p.identity == record.owner) {
-            return None;
+            return Prepare::OwnerAlive;
         }
-        launch::prepare(state, id, shell, cwd, record).ok()
+        match launch::prepare(state, id, shell, cwd, record) {
+            Ok((file, argv, cwd)) => Prepare::Ready(file, argv, cwd),
+            Err(_) => Prepare::None,
+        }
     }
 
     fn owners(&self) -> impl Iterator<Item = Identity> + '_ {
@@ -299,6 +318,7 @@ mod tests {
             stream: Stream::default(),
             launch: None,
             rearmed: false,
+            owner_wait_since_ms: None,
         }
     }
 
@@ -368,5 +388,26 @@ mod tests {
         assert!(!format!("{t:?}").contains("private-token"));
         let public = serde_json::to_string(&crate::terminals::Public(t.clone())).unwrap();
         assert!(!public.contains("resume") && !public.contains("private-command") && !public.contains("private-token"));
+    }
+
+    #[test]
+    fn prepare_reports_owner_alive_for_running_process_instead_of_dropping_record() {
+        let (Some(user), ProcessState::Alive(me)) =
+            (platform::resume_user(), platform::resume_process(std::process::id()))
+        else {
+            return;
+        };
+        let mut s = Resume { user, ..state() };
+        assert!(set(&mut s, 10, 60, me.identity, &[]));
+        assert_eq!(s.prepare(std::path::Path::new("."), 1, &["sh".into()], "/"), Prepare::OwnerAlive);
+        assert!(s.choice().is_some());
+    }
+
+    #[test]
+    fn defer_for_alive_owner_respects_bounded_deadline() {
+        let mut s = state();
+        assert!(s.should_defer_for_alive_owner(1_000, 10_000));
+        assert!(s.should_defer_for_alive_owner(10_999, 10_000));
+        assert!(!s.should_defer_for_alive_owner(11_000, 10_000));
     }
 }

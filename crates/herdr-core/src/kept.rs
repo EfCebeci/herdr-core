@@ -100,15 +100,21 @@ impl Core {
                 .unwrap_or_else(|| {
                     env.get("HOME").or_else(|| env.get("USERPROFILE")).cloned().unwrap_or_else(|| "/".into())
                 });
+            let now = now_ms();
             let mut resume = crate::resume::Resume::new(&self.paths.state);
-            let attempt = t
-                .resume
-                .take()
-                .filter(|_| resume.is_some())
-                .and_then(|old| old.prepare(&self.paths.state, id, &shell, &cwd));
-            let (launch, argv, cwd) = match attempt {
-                Some((file, argv, cwd)) => (Some(file), argv, cwd),
-                None => (None, shell.clone(), cwd),
+            let (launch, argv, cwd) = match t.resume.take() {
+                Some(mut old) if resume.is_some() => match old.prepare(&self.paths.state, id, &shell, &cwd) {
+                    crate::resume::Prepare::Ready(file, argv, cwd) => (Some(file), argv, cwd),
+                    crate::resume::Prepare::OwnerAlive
+                        if old.should_defer_for_alive_owner(now, crate::resume::owner_exit_wait_ms()) =>
+                    {
+                        t.resume = Some(old);
+                        t.restart_after_ms = now.saturating_add(250);
+                        continue;
+                    }
+                    crate::resume::Prepare::OwnerAlive | crate::resume::Prepare::None => (None, shell.clone(), cwd),
+                },
+                _ => (None, shell.clone(), cwd),
             };
             let resuming = launch.is_some();
             let (env, scope) = crate::api::terminal_env(&self, id, &cwd, env, resume.as_ref());
