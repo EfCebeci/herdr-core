@@ -29,6 +29,9 @@ pub struct Config {
     pub history_mb: Option<f64>,
     /// After a kept program is lost, show its last saved screen above its replacement (default off).
     pub restore_screen: Option<bool>,
+    /// Seconds between periodic crash-recovery screen snapshots for changed live kept terminals (default off; 0 disables).
+    #[serde(default, deserialize_with = "seconds")]
+    pub snapshot_interval_secs: Option<Duration>,
     /// Where the core listens (default under $XDG_RUNTIME_DIR). `HC_SOCKET` wins.
     pub socket: Option<String>,
     /// Seconds another machine gets to answer a call (a wait gets its own
@@ -72,6 +75,10 @@ impl Config {
 
     pub fn history_bytes(&self) -> usize {
         (self.history_mb.unwrap_or(5.0).max(0.0) * 1024.0 * 1024.0) as usize
+    }
+
+    pub fn snapshot_interval(&self) -> Option<Duration> {
+        self.snapshot_interval_secs.filter(|d| !d.is_zero())
     }
 }
 
@@ -134,11 +141,17 @@ mod tests {
         let c: Config = toml::from_str("notes_quiet = -1\nshell = ['sh']").unwrap();
         assert_eq!(c.notes_quiet, Some(Duration::ZERO));
         assert_eq!(c.shell().unwrap(), ["sh"]);
-        for setting in ["notes_quiet", "draft_wait"] {
+        for setting in ["notes_quiet", "draft_wait", "snapshot_interval_secs"] {
             for value in ["nan", "inf", "-inf", "1e100"] {
                 assert!(toml::from_str::<Config>(&format!("{setting} = {value}")).is_err());
             }
         }
+        assert_eq!(Config::default().snapshot_interval(), None);
+        assert_eq!(toml::from_str::<Config>("snapshot_interval_secs = 0").unwrap().snapshot_interval(), None);
+        assert_eq!(
+            toml::from_str::<Config>("snapshot_interval_secs = 30").unwrap().snapshot_interval(),
+            Some(Duration::from_secs(30))
+        );
     }
 
     #[test]

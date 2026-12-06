@@ -106,6 +106,7 @@ pub fn serve() -> io::Result<()> {
         }
         tokio::spawn(core.clone().watch_foreground());
         tokio::spawn(core.clone().save_when_due());
+        tokio::spawn(core.clone().snapshot_kept_periodically());
         tokio::spawn(core.clone().expire_image_answers());
         tokio::spawn(crate::schedule::runner::run_scheduler(core.clone()));
         let term = platform::termination();

@@ -81,6 +81,8 @@ pub struct State {
     /// When each terminal last printed anything, and how many times.
     pub last_output: HashMap<u32, Instant>,
     pub output_seq: HashMap<u32, u64>,
+    /// Output sequence last persisted by periodic kept-terminal snapshots.
+    pub last_snapshot_seq: HashMap<u32, u64>,
     /// Terminals a read is scrolling right now (viewers paused).
     pub stitching: HashSet<u32>,
     /// The last stitched read per terminal, good while it prints nothing:
@@ -454,6 +456,7 @@ impl Core {
         // Gone before it is announced: a fresh snapshot for a subscriber that
         // fell behind must not bring it back.
         let Some(was) = st.reg.terminals.remove(&id) else { return };
+        st.last_snapshot_seq.remove(&id);
         self.emit_from(st, "removed", id, serde_json::json!({}), Some(&was));
         let _ = std::fs::remove_file(self.snapshot_path(id));
         crate::api::forget_puts(st, |t| t.terminal == id);
@@ -651,6 +654,78 @@ impl Core {
             self.save(&st);
         }
         self.flush_saved().await
+    }
+
+    /// Persist screens of live kept terminals whose `output_seq` advanced since
+    /// the last snapshot, using atomic writes off the Tokio executor thread.
+    pub(crate) async fn snapshot_changed_kept(self: &Arc<Self>) -> usize {
+        let pending: Vec<(u32, u64, Vec<u8>)> = {
+            let st = self.lock();
+            if st.stopping {
+                return 0;
+            }
+            st.reg
+                .terminals
+                .iter()
+                .filter(|(_, t)| t.is_live() && t.keep)
+                .filter_map(|(&id, _)| {
+                    let seq = st.output_seq.get(&id).copied().unwrap_or(0);
+                    if seq == 0 || st.last_snapshot_seq.get(&id).copied() == Some(seq) {
+                        return None;
+                    }
+                    let bytes = st.screens.get(&id)?.snapshot()?;
+                    Some((id, seq, bytes))
+                })
+                .collect()
+        };
+        let mut written = 0;
+        for (id, seq, bytes) in pending {
+            let path = self.snapshot_path(id);
+            match tokio::task::spawn_blocking(move || write_atomic(&path, &bytes)).await {
+                Ok(Ok(())) => {
+                    let mut st = self.lock();
+                    if st.reg.terminals.get(&id).is_some_and(|t| t.is_live()) {
+                        st.last_snapshot_seq.insert(id, seq);
+                    }
+                    written += 1;
+                }
+                Ok(Err(e)) => {
+                    let _ = writeln!(
+                        io::stderr(),
+                        "core: cannot periodically save screen of {}: {e}",
+                        crate::terminals::address(id)
+                    );
+                }
+                Err(e) => {
+                    let _ = writeln!(io::stderr(), "core: periodic screen snapshot task failed: {e}");
+                }
+            }
+        }
+        written
+    }
+
+    /// Periodically snapshots changed live kept terminals when `snapshot_interval_secs` is configured.
+    pub(crate) async fn snapshot_kept_periodically(self: Arc<Self>) {
+        let mut last_tick = Instant::now();
+        loop {
+            if self.lock().stopping {
+                return;
+            }
+            match self.settings().snapshot_interval() {
+                Some(every) => {
+                    if last_tick.elapsed() >= every {
+                        let _ = self.snapshot_changed_kept().await;
+                        last_tick = Instant::now();
+                    }
+                    let remaining = every.saturating_sub(last_tick.elapsed());
+                    tokio::time::sleep(remaining.min(Duration::from_secs(5))).await;
+                }
+                None => {
+                    last_tick = Instant::now();
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }
+            }
+        }
     }
 }
 

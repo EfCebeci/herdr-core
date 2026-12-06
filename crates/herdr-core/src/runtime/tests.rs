@@ -933,3 +933,59 @@ fn output_records_last_output_ms_on_public_terminal_without_emitting_events() {
     drop(core);
     remove_root(&root);
 }
+
+#[tokio::test]
+async fn periodic_snapshots_save_only_changed_live_kept_terminals() {
+    let (core, root) = test_core();
+    let (kept_id, plain_id) = {
+        let mut st = core.lock();
+        let kept_id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal {
+                    argv: vec!["sh".into()],
+                    cwd: "/".into(),
+                    keep: true,
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        let plain_id = st
+            .reg
+            .create(
+                crate::terminals::NewTerminal {
+                    argv: vec!["sh".into()],
+                    cwd: "/".into(),
+                    keep: false,
+                    ..Default::default()
+                },
+                1,
+            )
+            .unwrap();
+        for id in [kept_id, plain_id] {
+            st.screens.insert(id, ghostty_vt::Terminal::new(80, 24, core.history_bytes()));
+        }
+        (kept_id, plain_id)
+    };
+
+    assert_eq!(core.snapshot_changed_kept().await, 0, "idle host writes nothing");
+
+    {
+        let mut st = core.lock();
+        core.output(&mut st, kept_id, b"before crash line\r\n");
+        core.output(&mut st, plain_id, b"unkept line\r\n");
+    }
+    assert_eq!(core.snapshot_changed_kept().await, 1);
+    assert!(core.snapshot_path(kept_id).exists());
+    assert!(!core.snapshot_path(plain_id).exists());
+    assert_eq!(core.snapshot_changed_kept().await, 0, "unchanged kept terminal is skipped");
+
+    core.output(&mut core.lock(), kept_id, b"second line\r\n");
+    assert_eq!(core.snapshot_changed_kept().await, 1);
+    let restored = core.take_saved_screen(kept_id).expect("saved snapshot exists").plain_text();
+    assert!(restored.contains("before crash line") && restored.contains("second line"), "{restored}");
+
+    drop(core);
+    remove_root(&root);
+}
